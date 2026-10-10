@@ -869,9 +869,6 @@ impl Island {
                 ..DrawOpts::default()
             };
 
-            // The bell mark is its own text run: the UI text layer resolves
-            // a single font per draw from the run's first char, so gluing it
-            // onto the title would shape the whole title in the emoji font.
             let bell = context_manager.bell(tab_index);
             let bell_width = if bell { BELL_DOT_SIZE + BELL_GAP } else { 0.0 };
 
