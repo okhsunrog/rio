@@ -14,12 +14,12 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-rio-vt = { path = "../rio-vt", version = "0.5.0", default-features = false }
+rio-vt = { path = "../rio-vt", version = "0.6.0", default-features = false }
 rio-fonts = { workspace = true, features = ["symbols-nerd-font"] }
 rio-graphics = { workspace = true }
 rustc-hash = { workspace = true }
 bitflags = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 teletypewriter = { workspace = true, optional = true }
@@ -37,3 +37,6 @@ pty = ["rio-vt/pty", "dep:teletypewriter", "dep:corcovado"]
 # machinery are most of the binary, and the protocol paths still parse
 # without them; only pixel decode is stubbed out.
 graphics = ["rio-vt/graphics"]
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }

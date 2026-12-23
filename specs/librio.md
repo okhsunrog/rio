@@ -35,8 +35,12 @@ our own renderer can be built on it, so can a third-party CPU renderer, a wasm
 canvas, a TUI proxy, or a test harness.
 
 The callback surface is deliberately small: `userdata` + a `wakeup_cb` + a
-single enum-tagged `action_cb` + clipboard and close-surface callbacks. Adding
-a new action never changes the ABI struct. Input is a per-surface set of entry
+single enum-tagged `action_cb` + clipboard, close-surface and program-status
+callbacks. Adding a new action never changes the ABI struct. Program status
+(OSC 7501) is the one payload too rich for `rio_action_s` (four strings plus
+typed fields), so it has its own `program_status_cb`, appended at the end of
+the config struct: a zero-initialized config leaves it NULL and ignores
+OSC 7501. Input is a per-surface set of entry
 points: key (returns a consumed bool), text, preedit (IME), mouse
 button/pos/scroll, set_size, set_content_scale, set_focus, set_occlusion.
 
@@ -44,7 +48,7 @@ button/pos/scroll, set_size, set_content_scale, set_focus, set_occlusion.
 
 ```rust
 pub struct Engine { /* shared config, action fan-out */ }
-pub struct Surface { /* one PTY + grid; owns the IO thread */ }
+pub struct Surface { /* one PTY + grid; owns the IO threads */ }
 pub struct RenderState { /* snapshot + dirty rows */ }
 
 pub trait SurfaceDelegate: Send + Sync {
@@ -109,6 +113,8 @@ typedef struct {
   void (*action_cb)(void *ud, rio_surface_t*, rio_action_s);
   void (*clipboard_write_cb)(void *ud, int kind, const char *utf8);
   void (*close_surface_cb)(void *ud, rio_surface_t*);
+  void (*program_status_cb)(void *ud, rio_surface_t*,
+                            const rio_program_status_s*); /* OSC 7501 */
 } rio_runtime_config_s;
 
 rio_engine_t  *rio_engine_new(const rio_runtime_config_s*, const rio_config_t*);
@@ -127,6 +133,7 @@ void rio_surface_set_size(rio_surface_t*, uint16_t cols, uint16_t rows,
 void rio_surface_set_content_scale(rio_surface_t*, double);
 void rio_surface_set_focus(rio_surface_t*, bool);
 void rio_surface_set_occlusion(rio_surface_t*, bool);
+void rio_surface_set_cursor_shaping_break(rio_surface_t*, bool); /* host splits runs at the cursor; default true */
 
 rio_render_state_t *rio_render_state_new(rio_surface_t*);
 void rio_render_state_free(rio_render_state_t*);
@@ -142,7 +149,9 @@ rio_cursor_s rio_render_state_cursor(const rio_render_state_t*);
 Every `extern "C"` entry point wraps its body in `catch_unwind`, a Rust panic
 must never unwind into Swift/C (UB).
 
-Threading contract (identical to today's rioterm split): the surface owns one
-PTY IO thread; `wakeup_cb`/`action_cb` may fire on it and must only
+Threading contract (identical to today's rioterm split): the surface owns the
+PTY IO threads, a reader and a writer; `wakeup_cb`/`action_cb` may fire on the
+reader and must only
 flag/schedule. All `render_state_*` calls and input calls are host-thread safe
-(input posts to the IO channel; render-state update takes the FairMutex).
+(input posts to the IO channel; render-state update takes the terminal lock,
+which the reader yields to between chunks).

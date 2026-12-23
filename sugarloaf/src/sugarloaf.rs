@@ -55,9 +55,8 @@ pub struct Sugarloaf<'a> {
     font_cache: FontCache,
     /// Immediate-mode UI-text recorder. Overlays (tab titles, search
     /// overlay, command palette, etc.) drive this instead of the
-    /// `Content`/`BuilderState` pipeline. See `sugarloaf::text` and
-    /// `memory/project_sugarloaf_content_drop.md`. Phase 1a: scaffold
-    /// only — holds no atlases or GPU state yet.
+    /// `Content`/`BuilderState` pipeline. It owns its glyph atlases
+    /// and font caches; `update_font` hands it a reloaded library.
     text: crate::text::Text,
     /// Per-panel (rich_text_id) image overlays. Driven by the kitty
     /// graphics frontend path; read by the renderer's image pass.
@@ -282,7 +281,7 @@ impl Sugarloaf<'_> {
 
     #[inline]
     pub fn update_font(&mut self, font_library: &FontLibrary) {
-        tracing::info!("requested a font change");
+        log::info!("requested a font change");
 
         // Clear the global font data cache to ensure fonts are reloaded
         crate::font::clear_font_data_cache();
@@ -296,6 +295,8 @@ impl Sugarloaf<'_> {
 
         self.state.reset();
         self.state.set_fonts(font_library, &mut self.renderer);
+        // The UI text renderer keeps its own library and caches.
+        self.text.set_fonts(font_library);
     }
 
     /// Look up a single glyph in the font cache without performing
@@ -512,14 +513,14 @@ impl Sugarloaf<'_> {
             Ok(img) => img.to_rgba8(),
             Err(e) => {
                 let msg = format!("'{}': {}", image.path, e);
-                tracing::warn!("failed to load background image {}", msg);
+                log::warn!("failed to load background image {}", msg);
                 return Err(msg);
             }
         };
         let (img_w, img_h) = decoded.dimensions();
         if img_w == 0 || img_h == 0 {
             let msg = format!("'{}' decoded to a {}x{} image", image.path, img_w, img_h);
-            tracing::warn!("background image {}", msg);
+            log::warn!("background image {}", msg);
             return Err(msg);
         }
 
@@ -1245,7 +1246,7 @@ impl Sugarloaf<'_> {
                 && self.background_color.is_some_and(|c| c.a < 1.0)
             {
                 self.warned_filters_opacity = true;
-                tracing::warn!(
+                log::warn!(
                     "[renderer] filters overwrite the frame's alpha channel; \
                      window.opacity < 1 has no effect while filters are active"
                 );

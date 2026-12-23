@@ -7,7 +7,7 @@ use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 
-use super::Row;
+use super::{GridSquare, Row};
 use crate::crosswords::Line;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
@@ -250,7 +250,7 @@ impl<T> Storage<T> {
     #[inline]
     pub fn grow_all_rows(&mut self, columns: usize)
     where
-        T: Clone + Default,
+        T: Clone + Default + PartialEq + GridSquare,
     {
         for row in &mut self.inner {
             row.grow(columns);
@@ -276,7 +276,7 @@ impl<T> Storage<T> {
     /// swap than going through slice::swap.
     ///
     /// `Row<T>` is currently 5 usizes wide: `inner: Vec<T>` (3 usize) +
-    /// `occ: usize` (1) + `kitty_virtual_placeholder: bool` (1 with padding).
+    /// `marks` (1) + `occ: u16` and the flag bytes (1 with padding).
     /// The hand-rolled qword loop has to copy that many slots — bumping
     /// the field count requires bumping the loop bound below.
     pub fn swap(&mut self, a: Line, b: Line) {
@@ -951,5 +951,65 @@ mod tests {
         let mut row = Row::new(1);
         row[Column(0)] = content;
         row
+    }
+
+    // Rows truncated off the ring wait in the pool, up to MAX_CACHE_SIZE
+    // of them, and a later growth takes them back blank at the current
+    // width instead of allocating.
+    #[test]
+    fn truncated_rows_are_pooled_and_handed_back_blank() {
+        let mut storage = Storage::<char>::with_capacity(3, 2);
+        storage.initialize(1500, 2);
+        assert_eq!(storage.len, 1503);
+        assert_eq!(storage.inner.len(), 1503);
+        for row in &mut storage.inner[400..1500] {
+            row[Column(0)] = 'x';
+            row[Column(1)] = 'y';
+        }
+
+        // Shrinking far enough past the cache headroom truncates the
+        // ring: the rows past `len` go to the pool, the excess is freed.
+        storage.shrink_lines(1200);
+        assert_eq!(storage.len, 303);
+        assert_eq!(storage.inner.len(), 303);
+        assert_eq!(storage.free.len(), MAX_CACHE_SIZE);
+        let pooled: Vec<*const char> =
+            storage.free.iter().map(|row| row.inner.as_ptr()).collect();
+
+        // Growing again drains the pool before allocating anything.
+        storage.initialize(1, 2);
+        assert_eq!(storage.len, 304);
+        assert_eq!(storage.inner.len(), 303 + MAX_CACHE_SIZE);
+        assert!(storage.free.is_empty());
+        let reused = storage.inner[303..]
+            .iter()
+            .filter(|row| pooled.contains(&row.inner.as_ptr()))
+            .count();
+        assert_eq!(reused, MAX_CACHE_SIZE, "every pooled buffer came back");
+        for row in &storage.inner[303..] {
+            assert_eq!(row.inner.len(), 2);
+            assert!(
+                row.inner.iter().all(|c| *c == char::default()),
+                "a recycled row is blank"
+            );
+            assert_eq!(row.occ, 0);
+        }
+    }
+
+    // The pool never grows past MAX_CACHE_SIZE: a second truncation
+    // with the pool already full frees the rows instead.
+    #[test]
+    fn the_pool_is_capped() {
+        let mut storage = Storage::<char>::with_capacity(3, 1);
+        storage.initialize(4000, 1);
+        storage.shrink_lines(1500);
+        assert_eq!(storage.free.len(), MAX_CACHE_SIZE);
+        let pooled: Vec<*const char> =
+            storage.free.iter().map(|row| row.inner.as_ptr()).collect();
+        storage.shrink_lines(1500);
+        assert_eq!(storage.free.len(), MAX_CACHE_SIZE);
+        let still: Vec<*const char> =
+            storage.free.iter().map(|row| row.inner.as_ptr()).collect();
+        assert_eq!(pooled, still, "a full pool keeps what it had");
     }
 }

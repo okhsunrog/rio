@@ -7,9 +7,9 @@ use std::os::raw::c_char;
 use std::{env, slice, str};
 
 use libc::{setlocale, LC_ALL, LC_CTYPE};
+use log::debug;
 use objc::runtime::{Class, Object};
 use objc::{msg_send, sel, sel_impl};
-use tracing::debug;
 const FALLBACK_LOCALE: &str = "UTF-8";
 
 pub fn set_locale_environment() {
@@ -76,7 +76,7 @@ fn system_locale() -> String {
             let country_code_str = nsstring_as_str(country_code).to_owned();
             let _: () = msg_send![country_code, release];
 
-            format!("{}_{}.UTF-8", &language_code_str, &country_code_str)
+            format!("{}_{}.UTF-8", language_code_str, country_code_str)
         } else {
             let identifier: *const Object = msg_send![locale, localeIdentifier];
             let identifier_str = nsstring_as_str(identifier).to_owned();

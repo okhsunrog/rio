@@ -88,6 +88,15 @@ pub enum Msg {
     /// Data that should be written to the PTY.
     Input(Cow<'static, [u8]>),
 
+    /// The owner's answer to a query the parser could not answer itself
+    /// (see `Crosswords::ui_query_sent`), or a reply the terminal routed
+    /// through the owner behind such a query (a `PtyWrite` event),
+    /// written like `Input`. Once it is queued the writer thread tells
+    /// the terminal one more of those is settled, so once the owner has
+    /// passed back everything the replies take the direct path again.
+    /// Empty when the owner declined to answer.
+    Reply(Cow<'static, [u8]>),
+
     #[allow(dead_code)]
     Shutdown,
 
@@ -109,9 +118,17 @@ pub enum ClickState {
 /// - `Noop` — no terminal-side change worth rendering for
 /// - `Full` — global state changed (resize, palette, mode flip),
 ///   force a full rebuild even if no individual row is dirty
-/// - `Partial` — at least one row's content changed; the snapshot's
-///   per-row dirty bits identify which rows
-/// - `CursorOnly` — cursor moved/blinked, no cell content changed
+/// - `Partial`: at least one row's content changed, or the cursor
+///   moved (its row and the row it left shape differently, so both
+///   are marked); the snapshot's per-row dirty bits identify which rows
+/// - `Scroll`: rows of one scroll region moved by a whole number of
+///   lines and nothing else changed globally. The snapshot rotates the
+///   rows it holds the same way, and copies only the rows the scroll
+///   exposed plus rows with their dirty bit set; a renderer that keeps
+///   per-row output can rotate it too and rebuild the same rows, or
+///   treat this as `Full`
+/// - `CursorOnly`: the cursor blinked or the window focus changed;
+///   set by the UI, never by the terminal, and no row is rebuilt
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalDamage {
     /// Nothing changed — skip rendering entirely
@@ -121,8 +138,49 @@ pub enum TerminalDamage {
     Full,
     /// At least one row changed; consult per-row dirty bits
     Partial,
-    /// Only the cursor position has changed
+    /// Visible rows `start..end` moved up by `delta` lines (down when
+    /// negative); consult per-row dirty bits for the rest
+    Scroll(ScrollDamage),
+    /// Only the cursor's visibility changed: a blink, a focus change
     CursorOnly,
+}
+
+/// Visible rows `start..end` moved up by `delta` lines, down when
+/// `delta` is negative. `|delta| < end - start`; zero when scrolls in
+/// both directions cancelled out, or when output scrolled under a
+/// viewport in history that kept showing the same rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollDamage {
+    pub start: usize,
+    pub end: usize,
+    pub delta: i32,
+}
+
+impl ScrollDamage {
+    /// The rows a rotation by `delta` leaves holding content that was
+    /// never in that position: the bottom `delta` rows of the region
+    /// when scrolling up, the top ones when scrolling down.
+    #[inline]
+    pub fn exposed(&self) -> std::ops::Range<usize> {
+        let n = self.delta.unsigned_abs() as usize;
+        if self.delta >= 0 {
+            self.end - n..self.end
+        } else {
+            self.start..self.start + n
+        }
+    }
+
+    /// Rotate `rows[start..end]` the way the region's content moved.
+    #[inline]
+    pub fn rotate<T>(&self, rows: &mut [T]) {
+        let region = &mut rows[self.start..self.end];
+        let n = self.delta.unsigned_abs() as usize;
+        if self.delta >= 0 {
+            region.rotate_left(n);
+        } else {
+            region.rotate_right(n);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -132,7 +190,9 @@ pub enum RioEvent {
     PrepareUpdateConfig,
     /// New terminal content available.
     Render,
-    /// New terminal content available per route.
+    /// A render asked for by a change made outside the parser on one
+    /// route, a viewport scroll or a selection; what the parser changes
+    /// is announced by the PTY thread's `TerminalDamaged` instead.
     RenderRoute(usize),
     /// Terminal content changed — lightweight notification (no damage payload).
     /// Damage stays in the terminal; renderer extracts it when it locks.
@@ -164,6 +224,19 @@ pub enum RioEvent {
     GlyphProtocolQuery {
         route_id: usize,
         cp: u32,
+    },
+    /// A `q;grapheme=` request (spec §5.3) arrived from the PTY in
+    /// `route_id`. `one_cell` is the terminal's half of the answer:
+    /// whether the cluster, printed at the cursor in the current mode,
+    /// lands in a single cell. The frontend adds the font half, by
+    /// resolving and shaping the cluster the way the grid draws it,
+    /// and passes the reply back as the answer to a query only it can
+    /// answer, which lowers the fence the query raised. Only sent
+    /// when the session opted in with `set_glyph_grapheme_query`.
+    GlyphProtocolGraphemeQuery {
+        route_id: usize,
+        cps: Vec<char>,
+        one_cell: bool,
     },
     Paste,
     Copy(String),
@@ -245,6 +318,15 @@ pub enum RioEvent {
     /// even if the user focuses a different split mid-flight.
     PtyWrite(usize, String),
 
+    /// The program on `route_id` just enabled focus events (DECSET 1004)
+    /// and is owed the current state, `focused` at the time. A host that
+    /// also writes its own focus reports answers with
+    /// `Crosswords::focus_report()` read under the terminal lock and
+    /// written on the same path as those reports, so the two can never
+    /// reach the program out of order; one that handles events
+    /// synchronously under the lock can use `focused` as is.
+    FocusReport(usize, bool),
+
     /// Request to write the text area size to the PTY of `route_id`.
     TextAreaSizeRequest(
         usize,
@@ -259,8 +341,21 @@ pub enum RioEvent {
     /// Progress bar report from OSC 9;4 sequence
     ProgressReport(ProgressReport),
 
+    /// OSC 7501 program status, or a lifecycle event that affects it.
+    ProgramStatus(ProgramStatusEvent),
+
     /// Terminal bell ring, from the PTY identified by `route_id`.
     Bell(usize),
+
+    /// OSC 133 `D` after a `C` on the PTY identified by `route_id`: a
+    /// shell command finished. `exit_status` is `None` when the shell
+    /// sent none; `duration` is measured from the `C` that started the
+    /// command's output.
+    CommandFinished {
+        route_id: usize,
+        exit_status: Option<i32>,
+        duration: crate::time::Duration,
+    },
 
     /// Desktop notification from OSC 9 or OSC 777.
     DesktopNotification {
@@ -315,6 +410,9 @@ impl Debug for RioEvent {
             RioEvent::PtyWrite(route_id, text) => {
                 write!(f, "PtyWrite(route={route_id}, {text})")
             }
+            RioEvent::FocusReport(route_id, focused) => {
+                write!(f, "FocusReport(route={route_id}, focused={focused})")
+            }
             RioEvent::Title(route_id, title) => {
                 write!(f, "Title route {route_id} ({title})")
             }
@@ -335,6 +433,7 @@ impl Debug for RioEvent {
             RioEvent::ProgressReport(report) => {
                 write!(f, "ProgressReport({:?})", report)
             }
+            RioEvent::ProgramStatus(event) => write!(f, "ProgramStatus({event:?})"),
             RioEvent::MouseCursorDirty => write!(f, "MouseCursorDirty"),
             RioEvent::ResetTitle => write!(f, "ResetTitle"),
             RioEvent::PrepareUpdateConfig => write!(f, "PrepareUpdateConfig"),
@@ -354,8 +453,26 @@ impl Debug for RioEvent {
             RioEvent::GlyphProtocolQuery { route_id, cp } => {
                 write!(f, "GlyphProtocolQuery route {route_id} cp {cp:#x}")
             }
+            RioEvent::GlyphProtocolGraphemeQuery {
+                route_id,
+                cps,
+                one_cell,
+            } => {
+                write!(
+                    f,
+                    "GlyphProtocolGraphemeQuery route {route_id} cps {cps:?} one_cell {one_cell}"
+                )
+            }
             RioEvent::Scroll(scroll) => write!(f, "Scroll {scroll:?}"),
             RioEvent::Bell(route_id) => write!(f, "Bell route {route_id}"),
+            RioEvent::CommandFinished {
+                route_id,
+                exit_status,
+                duration,
+            } => write!(
+                f,
+                "CommandFinished route {route_id} status {exit_status:?} after {duration:?}"
+            ),
             RioEvent::DesktopNotification { title, body } => {
                 write!(f, "DesktopNotification({title}, {body})")
             }
@@ -573,4 +690,66 @@ pub struct ProgressReport {
     pub state: ProgressState,
     /// Optional progress percentage (0-100), only used with Set, Error, and Pause states
     pub progress: Option<u8>,
+}
+
+/// Body of the reply to the OSC 7501 support query (`OSC 7501 ; ? ST`):
+/// `?` plus the states and kinds this terminal accepts, so a program can
+/// fall back when it wants one from a later revision of the spec.
+/// `clear` is left out because it is not a state.
+pub const PROGRAM_STATUS_QUERY_REPLY: &str =
+    "?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+
+/// `state` of an OSC 7501 program status report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramState {
+    /// At rest, waiting for the user's next instruction.
+    Idle,
+    Working,
+    Done,
+    /// Waiting on the user; `ProgramStatus::kind` says for what.
+    Blocked,
+    Error,
+    /// Remove the addressed record and everything beneath it (every
+    /// record on the terminal when the report has no `id`).
+    Clear,
+}
+
+/// Why a `blocked` program is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// One validated OSC 7501 report. Each report replaces its record
+/// wholesale, so absent fields mean "not set", not "unchanged".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub state: ProgramState,
+    /// Only ever set on `Blocked`.
+    pub kind: Option<BlockedKind>,
+    /// Stable program identifier, e.g. `cargo` or `claude-code`.
+    pub app: Option<String>,
+    /// One human-readable line (decoded from base64).
+    pub msg: Option<String>,
+    /// Short label for the record (decoded from base64).
+    pub title: Option<String>,
+    /// 0-100; only on `Working` or `Blocked`, absent means indeterminate.
+    pub progress: Option<u8>,
+    /// Slash-separated record path; `None` addresses the root record.
+    pub id: Option<String>,
+}
+
+/// What the terminal tells its embedder about program status. Records
+/// live in the embedder; the lifecycle events tell it when the spec
+/// requires dropping some of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramStatusEvent {
+    Report(ProgramStatus),
+    /// OSC 133 `A`: a new shell prompt began, so `working` and `blocked`
+    /// records must be dropped (`idle` may be; `done`/`error` survive).
+    PromptStart,
+    /// Full reset (RIS): every record is removed.
+    Reset,
 }

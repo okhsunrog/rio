@@ -1,3 +1,4 @@
+use log::trace;
 use std::collections::HashMap;
 #[cfg(not(target_os = "netbsd"))]
 use std::os::raw::{c_int, c_short};
@@ -6,7 +7,6 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use std::{cmp, fmt, ptr};
-use tracing::trace;
 
 use libc::{self, time_t};
 
@@ -387,8 +387,8 @@ impl Events {
     }
 
     pub fn clear(&mut self) {
-        self.sys_events.0.truncate(0);
-        self.events.truncate(0);
+        self.sys_events.0.clear();
+        self.events.clear();
         self.event_map.clear();
     }
 }

@@ -19,6 +19,7 @@ pub mod formatter;
 pub mod grid;
 pub mod pos;
 pub mod search;
+pub mod semantic;
 pub mod square;
 pub mod style;
 pub mod vi_mode;
@@ -40,7 +41,7 @@ use crate::crosswords::colors::term::TermColors;
 use crate::crosswords::grid::{Dimensions, Grid, GridSquare, Scroll};
 use crate::crosswords::square::{CellFlags, Wide};
 use crate::event::WindowId;
-use crate::event::{EventListener, RioEvent, TerminalDamage};
+use crate::event::{EventListener, RioEvent, ScrollDamage, TerminalDamage};
 use crate::performer::handler::Handler;
 use crate::performer::parser::Params;
 use crate::selection::{Selection, SelectionRange, SelectionType};
@@ -49,6 +50,7 @@ use attr::*;
 use base64::{engine::general_purpose, Engine as _};
 use bitflags::bitflags;
 use grid::row::Row;
+use log::{debug, info, trace, warn};
 use pos::{
     Boundary, CharsetIndex, Column, Cursor, CursorState, Direction, Line, Pos, Side,
 };
@@ -59,7 +61,6 @@ use std::ops::{Index, IndexMut, Range};
 use std::option::Option;
 use std::ptr;
 use std::sync::Arc;
-use tracing::{debug, info, trace, warn};
 use vi_mode::{ViModeCursor, ViMotion};
 
 pub type NamedColor = colors::NamedColor;
@@ -69,6 +70,11 @@ pub const MIN_LINES: usize = 1;
 
 // Max. number of graphics stored in a single cell.
 // const MAX_GRAPHICS_PER_CELL: usize = 20;
+
+/// Longest a synchronized update (mode 2026) may hold presentation. Every
+/// BSU re-arms it.
+pub const SYNC_UPDATE_TIMEOUT: crate::time::Duration =
+    crate::time::Duration::from_millis(1000);
 
 bitflags! {
      #[derive(Debug, Copy, Clone)]
@@ -102,6 +108,9 @@ bitflags! {
         /// across main/alt screens (the mode lives on the terminal,
         /// not the grid), matching contour.
         const GRAPHEME_CLUSTER        = 1 << 24;
+        /// DEC private mode 2026: synchronized output. While set, bytes
+        /// still reach the grid but the renderer holds the last frame.
+        const SYNC_UPDATE             = 1 << 25;
         const MOUSE_MODE = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits() | Self::MOUSE_REPORT_X10.bits();
         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
                                       | Self::REPORT_EVENT_TYPES.bits()
@@ -261,13 +270,50 @@ struct TermDamageState {
     /// Information about damage on terminal lines.
     lines: Vec<LineDamage>,
 
-    /// Old terminal cursor point.
+    /// Where the rendered cursor was when the last frame was consumed:
+    /// the vi cursor in vi mode, the terminal cursor otherwise.
     last_cursor: Pos,
 
-    /// Last Vi cursor point.
-    last_vi_cursor_point: Option<Pos>,
-    // Old selection range.
-    last_selection: Option<SelectionRange>,
+    /// Rows of one scroll region moved since damage was last reset, in
+    /// viewport rows.
+    scroll: Option<ScrollDamage>,
+
+    /// The display offset the last snapshot's rows and the moves
+    /// recorded since account for. A snapshot taken at another offset
+    /// copies every row.
+    view_offset: usize,
+
+    /// The moves `reset` consumed and no snapshot has applied yet.
+    rotation: Rotation,
+}
+
+/// What a snapshot owes the rows it holds for moves already reported.
+#[derive(Debug, Clone, Copy, Default)]
+enum Rotation {
+    #[default]
+    None,
+    Rotate(ScrollDamage),
+    /// Moves that don't add up to one rotation: copy every row.
+    Lost,
+}
+
+impl Rotation {
+    fn absorb(&mut self, scroll: ScrollDamage) {
+        *self = match *self {
+            Rotation::None => Rotation::Rotate(scroll),
+            Rotation::Rotate(mut held)
+                if held.start == scroll.start && held.end == scroll.end =>
+            {
+                held.delta += scroll.delta;
+                if held.delta.unsigned_abs() as usize >= held.end - held.start {
+                    Rotation::Lost
+                } else {
+                    Rotation::Rotate(held)
+                }
+            }
+            _ => Rotation::Lost,
+        };
+    }
 }
 
 impl TermDamageState {
@@ -278,8 +324,9 @@ impl TermDamageState {
             full: true,
             lines,
             last_cursor: Default::default(),
-            last_vi_cursor_point: Default::default(),
-            last_selection: Default::default(),
+            scroll: None,
+            rotation: Rotation::None,
+            view_offset: 0,
         }
     }
 
@@ -287,9 +334,9 @@ impl TermDamageState {
     fn resize(&mut self, num_lines: usize) {
         // Reset point, so old cursor won't end up outside of the viewport.
         self.last_cursor = Default::default();
-        self.last_vi_cursor_point = None;
-        self.last_selection = None;
         self.full = true;
+        self.scroll = None;
+        self.rotation = Rotation::None;
 
         self.lines.clear();
         self.lines.reserve(num_lines);
@@ -304,28 +351,21 @@ impl TermDamageState {
         self.lines[line].mark_damaged();
     }
 
-    fn damage_selection(&mut self, selection: SelectionRange, display_offset: usize) {
-        let display_offset = display_offset as i32;
-        let last_visible_line = self.lines.len() as i32 - 1;
-
-        // Don't damage invisible selection.
-        if selection.end.row.0 + display_offset < 0
-            || selection.start.row.0.abs() < display_offset - last_visible_line
-        {
-            return;
-        };
-
-        let start = std::cmp::max(selection.start.row.0 + display_offset, 0);
-        let end = (selection.end.row.0 + display_offset).clamp(0, last_visible_line);
-        for line in start as usize..=end as usize {
-            self.damage_line(line);
-        }
-    }
-
     /// Reset information about terminal damage.
     fn reset(&mut self) {
         self.full = false;
         self.lines.iter_mut().for_each(|line| line.reset());
+        if let Some(scroll) = self.scroll.take() {
+            self.rotation.absorb(scroll);
+        }
+    }
+
+    /// Every move not yet applied to a snapshot, reported or not.
+    fn take_rotation(&mut self) -> Rotation {
+        if let Some(scroll) = self.scroll.take() {
+            self.rotation.absorb(scroll);
+        }
+        std::mem::take(&mut self.rotation)
     }
 }
 
@@ -400,6 +440,33 @@ fn version_number(mut version: &str) -> usize {
     version_number
 }
 
+/// Codepoints the narrow run scanner skips without a lookup, eight at a
+/// time.
+const LATIN_LANES: usize = 8;
+
+/// The printable codepoints up to U+00FF: the two ranges `0x20..=0x7E`
+/// and `0xA0..=0xFF`. Exactly the codepoints below U+0100 whose width
+/// is one (the rest are controls with no width), and none of them ever
+/// continues a grapheme cluster, so a run scanner can take them with no
+/// width or class lookup. Pinned against the width table by a test.
+#[inline]
+fn is_latin_printable(cp: u32) -> bool {
+    cp.wrapping_sub(0x20) <= 0x7E - 0x20 || cp.wrapping_sub(0xA0) <= 0xFF - 0xA0
+}
+
+/// Whether a codepoint of class `next` would continue the grapheme
+/// cluster of a cell that holds exactly one codepoint of class `prev`,
+/// freshly written. Inside a bulk run that is the only shape the
+/// previous cell can have, so this pair test is the whole mode-2027
+/// break decision; `try_cluster_append` does the same against a real
+/// cell, marks and all.
+#[inline]
+fn continues_fresh_cell(prev: u8, next: u8) -> bool {
+    use crate::grapheme_lut::{is_break_lut, start_state};
+    let mut state = start_state(prev);
+    !is_break_lut(prev, next, &mut state)
+}
+
 /// True when (`base`, `vs`) appears in Unicode's `emoji-variation-sequences.txt`,
 /// i.e. `vs` (U+FE0F or U+FE0E) is defined to have an effect on this base.
 /// Equivalent to kitty's `is_emoji_presentation_base` guard — the
@@ -417,11 +484,90 @@ pub(crate) fn vs_is_valid_base(base: char, vs: char) -> bool {
     Presentation::for_grapheme(s).1.is_some()
 }
 
+/// Whether `cps`, printed at the cursor, would land in a single cell
+/// under the current clustering mode. This is the terminal's half of a
+/// Glyph Protocol grapheme query (spec §5.3): it replays the decision
+/// [`Crosswords::input`] makes for each codepoint, without touching
+/// the grid. After the base, each codepoint either joins the cell, is
+/// dropped (neither joins nor splits), or opens a new cell, which
+/// fails the check:
+///
+/// - No width at all (a control): `input` ignores it. Dropped.
+/// - Mode 2027 on, above Latin-1, no UAX #29 break: joins. An invalid
+///   variation selector is ignored instead, and leaves the break state
+///   untouched. Latin-1 never continues a cluster (the scalar and bulk
+///   writers agree on that).
+/// - Otherwise, zero width: mode 2027 drops it (the cluster rules just
+///   said it starts a new cluster, and a mark with no base has nothing
+///   to ride); legacy attaches it wcwidth-style. Either way, no split.
+/// - Otherwise, a width: a new cell.
+///
+/// The base itself must open a cell: a zero-width or control codepoint
+/// has none of its own.
+pub(crate) fn grapheme_fits_one_cell(cps: &[char], clustering: bool) -> bool {
+    use crate::codepoint_width::codepoint_width;
+    use crate::grapheme_lut::{class_of, is_break_lut, start_state};
+
+    let Some((&base, rest)) = cps.split_first() else {
+        return false;
+    };
+    if !matches!(codepoint_width(base as u32), Some(w) if w > 0) {
+        return false;
+    }
+    let mut prev = class_of(base);
+    let mut state = start_state(prev);
+    let mut last_cp = base;
+    for &c in rest {
+        let Some(width) = codepoint_width(c as u32) else {
+            continue;
+        };
+        if clustering && c > '\u{FF}' {
+            let class = class_of(c);
+            // `try_cluster_append` rebuilds the state from the cell's
+            // contents each time, so a codepoint it doesn't store
+            // leaves no trace: probe on a copy, keep it only when
+            // stored.
+            let mut probe = state;
+            if !is_break_lut(prev, class, &mut probe) {
+                if matches!(c, '\u{FE0E}' | '\u{FE0F}') && !vs_is_valid_base(last_cp, c) {
+                    continue;
+                }
+                state = probe;
+                prev = class;
+                last_cp = c;
+                continue;
+            }
+        }
+        if width == 0 {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 // Max size of the window title stack.
 const TITLE_STACK_MAX_DEPTH: usize = 4096;
 
 // Max size of the keyboard modes.
 const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 8;
+
+/// Where parser replies go when the PTY has a writer thread; see
+/// [`Crosswords::set_reply_sink`].
+pub struct ReplySink(pub Box<dyn Fn(String) + Send>);
+
+impl std::ops::Deref for ReplySink {
+    type Target = dyn Fn(String) + Send;
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl std::fmt::Debug for ReplySink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplySink")
+    }
+}
 
 #[derive(Debug)]
 pub struct Crosswords<U>
@@ -435,6 +581,22 @@ where
     pub grid: Grid<Square>,
     inactive_grid: Grid<Square>,
     scroll_region: Range<Line>,
+    /// Where a parser reply (DA, DSR, DECRQM and the like) goes the
+    /// moment it is produced, when the PTY has a writer thread; see
+    /// [`Self::set_reply_sink`]. Without one, replies are events.
+    reply_sink: Option<ReplySink>,
+    /// The configured palette, so a color query is answered here with
+    /// the program's override or the configured color, without a trip
+    /// to the owner of the terminal. Unset for an embedder that keeps
+    /// its palette to itself; the query then goes out as an event.
+    default_colors: Option<crate::config::colors::term::List>,
+    /// Queries only the owner of the terminal can answer (the
+    /// clipboard, the text area in pixels, a color when no palette was
+    /// given) that went out as events and are not answered yet. While
+    /// one is outstanding every reply goes the same way, so a program
+    /// using one reply as a fence for another sees them in the order
+    /// it asked.
+    ui_queries_pending: u32,
     tabs: TabStops,
     event_proxy: U,
     pub selection: Option<Selection>,
@@ -455,16 +617,57 @@ where
     pub cursor_shape: CursorShape,
     pub default_cursor_shape: CursorShape,
     pub blinking_cursor: bool,
+    /// Whether the cursor blinks by default: what `CSI 0 SP q` and a
+    /// reset go back to, with `default_cursor_shape`.
+    pub default_blinking_cursor: bool,
+    /// The user chose the default blink, so mode 12 (`?12h`/`?12l`) is
+    /// ignored: a program using it could otherwise stop
+    /// the blink for good, mode 12 having no way back to the default.
+    /// DECSCUSR, which has one, still applies.
+    ignore_blink_mode: bool,
+    /// Whether the cursor still follows the defaults: no program chose a
+    /// style since the last `CSI 0 SP q` or reset. Only then does a new
+    /// default (a config reload) change the cursor on screen, so a
+    /// reload doesn't undo a program's insert-mode beam.
+    cursor_is_default: bool,
     pub window_id: WindowId,
     pub route_id: usize,
     title_stack: Vec<String>,
     pub current_directory: Option<std::path::PathBuf>,
-    /// Shell state from `OSC 1337 ; SetUserVar` (iTerm2 style).
-    pub user_vars: rustc_hash::FxHashMap<String, String>,
 
     /// Whether a `TerminalDamaged` event is already in flight to the renderer.
     /// Set by PTY thread before sending; cleared by renderer after extracting damage.
     pub damage_event_in_flight: bool,
+
+    /// When the last BSU of the active synchronized update arrived.
+    pub sync_update_started: Option<crate::time::Instant>,
+    /// Whether the embedder handles OSC 7501. Off by default: until an
+    /// embedder opts in, the support query goes unanswered (so programs
+    /// don't believe in a protocol nobody acts on) and reports are
+    /// dropped here instead of waking the embedder for nothing.
+    program_status_enabled: bool,
+    /// Keyboard focus as the host last reported it. To the program a pane
+    /// in a background tab or split is unfocused, so hosts report their
+    /// own pane switches too. Read when a program enables focus events.
+    focused: bool,
+    /// Whether an OSC 7501 report arrived since the last full reset.
+    /// Until one does, prompts and resets send no program-status events,
+    /// so terminals that never use the protocol never wake the embedder
+    /// for it.
+    program_status_seen: bool,
+    /// Whether the frontend answers Glyph Protocol grapheme queries
+    /// (`q;grapheme=`). Only a host that shapes the cluster the way
+    /// it draws it can answer, so this is off until one opts in, and
+    /// both the `cap=grapheme` advertisement and the
+    /// `reason=unsupported` reply follow it.
+    glyph_grapheme_query: bool,
+    /// Glyph Protocol payload formats accepted; see
+    /// [`Self::set_glyph_formats`].
+    glyph_formats: &'static [crate::ansi::glyph_protocol::GlyphFormat],
+
+    /// When the running shell command started its output (OSC 133 `C`),
+    /// so `D` can report how long it ran. `None` between commands.
+    command_started_at: Option<crate::time::Instant>,
 
     /// What DECRQM callers see after a full reset: the
     /// consumer-configured default for grapheme clustering (mode
@@ -479,6 +682,16 @@ where
     keyboard_mode_idx: usize,
     inactive_keyboard_mode_stack: [u8; KEYBOARD_MODE_STACK_MAX_DEPTH],
     inactive_keyboard_mode_idx: usize,
+}
+
+/// The focus event a program asked for with DECSET 1004: CSI I when
+/// focused, CSI O when not.
+pub fn focus_report(focused: bool) -> &'static str {
+    if focused {
+        "\x1b[I"
+    } else {
+        "\x1b[O"
+    }
 }
 
 impl<U: EventListener> Crosswords<U> {
@@ -510,6 +723,9 @@ impl<U: EventListener> Crosswords<U> {
             inactive_grid: alt,
             active_charset: CharsetIndex::default(),
             scroll_region,
+            reply_sink: None,
+            default_colors: None,
+            ui_queries_pending: 0,
             event_proxy,
             colors: term_colors,
             title: String::from(""),
@@ -527,12 +743,21 @@ impl<U: EventListener> Crosswords<U> {
             default_cursor_shape: cursor_shape,
             cursor_shape,
             blinking_cursor: false,
+            default_blinking_cursor: false,
+            ignore_blink_mode: false,
+            cursor_is_default: true,
             window_id,
             route_id,
             title_stack: Default::default(),
             current_directory: None,
-            user_vars: rustc_hash::FxHashMap::default(),
             damage_event_in_flight: false,
+            sync_update_started: None,
+            program_status_enabled: false,
+            focused: false,
+            program_status_seen: false,
+            glyph_grapheme_query: false,
+            glyph_formats: crate::ansi::glyph_protocol::GlyphFormat::ALL,
+            command_started_at: None,
             modify_other_keys: 0,
             keyboard_mode_stack: Default::default(),
             keyboard_mode_idx: 0,
@@ -546,21 +771,54 @@ impl<U: EventListener> Crosswords<U> {
     /// program's DECSET/DECRST still wins at runtime. Defaults to
     /// enabled; consumers whose renderers or downstream protocols
     /// assume legacy wcwidth cell layout can turn it off.
+    /// Opt in to OSC 7501 program status: answer the support query and
+    /// send reports and lifecycle events to the listener.
+    pub fn set_program_status_enabled(&mut self, enabled: bool) {
+        self.program_status_enabled = enabled;
+    }
+
+    /// Opt in to Glyph Protocol grapheme queries: the `s` reply lists
+    /// `cap=grapheme` and `q;grapheme=` is forwarded to the listener
+    /// as [`RioEvent::GlyphProtocolGraphemeQuery`]. The listener MUST
+    /// answer every forwarded query, since clients pipeline them and
+    /// wait for replies in order, and pass the answer back like the
+    /// other queries it answers, so the replies behind it keep their
+    /// place.
+    pub fn set_glyph_grapheme_query(&mut self, enabled: bool) {
+        self.glyph_grapheme_query = enabled;
+    }
+
+    /// The Glyph Protocol payload formats this terminal accepts, for a
+    /// frontend that draws registered glyphs itself and draws only
+    /// some. Every format by default; none switches the protocol off.
+    pub fn set_glyph_formats(
+        &mut self,
+        formats: &'static [crate::ansi::glyph_protocol::GlyphFormat],
+    ) {
+        self.glyph_formats = formats;
+    }
+
     pub fn set_grapheme_clustering(&mut self, enabled: bool) {
         self.grapheme_clustering_default = enabled;
         self.mode.set(Mode::GRAPHEME_CLUSTER, enabled);
     }
 
+    /// Everything on screen changed. No event goes out from here: the
+    /// thread draining the PTY announces whatever damage a burst left
+    /// once, at its end, so a scroll or a clear in the middle of output
+    /// does not wake the UI thread a second time. A viewport change
+    /// made from the UI thread asks for its own render, see
+    /// [`Self::scroll_display`].
     pub fn mark_fully_damaged(&mut self) {
-        // Only emit event if we weren't already fully damaged
-        let was_damaged = self.damage.full;
         self.damage.full = true;
+    }
 
-        // Request a render to display the damage
-        if !was_damaged {
-            self.event_proxy
-                .send_event(RioEvent::RenderRoute(self.route_id), self.window_id);
-        }
+    /// Ask the owner of the terminal to render. For a change made
+    /// outside the PTY thread's parse path, a viewport scroll or a
+    /// selection from the UI, since no burst follows to announce it.
+    pub fn request_render(&self) {
+        self.event_proxy
+            .send_event(RioEvent::RenderRoute(self.route_id), self.window_id);
     }
 
     #[inline]
@@ -568,26 +826,6 @@ impl<U: EventListener> Crosswords<U> {
         self.damage.full
     }
 
-    /// Update selection damage tracking.
-    /// This should be called when the selection changes to damage only the affected lines.
-    pub fn update_selection_damage(
-        &mut self,
-        new_selection: Option<SelectionRange>,
-        display_offset: usize,
-    ) {
-        // Damage old selection lines if they exist
-        if let Some(old_selection) = self.damage.last_selection {
-            self.damage.damage_selection(old_selection, display_offset);
-        }
-
-        // Damage new selection lines if they exist
-        if let Some(new_selection) = new_selection {
-            self.damage.damage_selection(new_selection, display_offset);
-        }
-
-        // Update the stored selection
-        self.damage.last_selection = new_selection;
-    }
     #[must_use]
     pub fn damage(&mut self) -> TermDamage<'_> {
         // Ensure the entire terminal is damaged after entering insert mode.
@@ -596,19 +834,24 @@ impl<U: EventListener> Crosswords<U> {
             self.mark_fully_damaged();
         }
 
-        let previous_cursor =
-            mem::replace(&mut self.damage.last_cursor, self.grid.cursor.pos);
+        let cursor = self.rendered_cursor_pos();
+        let previous_cursor = mem::replace(&mut self.damage.last_cursor, cursor);
 
-        if self.damage.full {
+        if self.damage.full || self.damage.scroll.is_some() {
             return TermDamage::Full;
         }
 
         // Add information about old cursor position and new one if they are not the same, so we
         // cover everything that was produced by `Term::input`.
         if self.damage.last_cursor != previous_cursor {
-            // Damage the entire line where the previous cursor was
-            let previous_line = previous_cursor.row.0 as usize;
-            self.damage.damage_line(previous_line);
+            // Damage the line the previous cursor was on. The lines are
+            // the active area's rows; in vi mode the cursor can be on a
+            // scrollback row, which has no line here and is skipped.
+            if let Ok(line) = usize::try_from(previous_cursor.row.0) {
+                if line < self.damage.lines.len() {
+                    self.damage.damage_line(line);
+                }
+            }
         }
 
         // Always damage current cursor.
@@ -620,29 +863,80 @@ impl<U: EventListener> Crosswords<U> {
         TermDamage::Partial(TermDamageIterator::new(&self.damage.lines, display_offset))
     }
 
-    /// Peek damage event based on current damage state
+    /// The grid position of the cursor a renderer draws: the vi cursor
+    /// in vi mode, the terminal cursor otherwise. The row may be in
+    /// scrollback in vi mode.
+    fn rendered_cursor_pos(&self) -> Pos {
+        if self.mode.contains(Mode::VI) {
+            self.vi_mode_cursor.pos
+        } else {
+            self.grid.cursor.pos
+        }
+    }
+
+    /// Peek damage event based on current damage state. A cursor move
+    /// is partial damage, not cursor-only: a renderer that shapes the
+    /// cursor cell as a run of its own rebuilds the row it left and the
+    /// row it is on, from the rows it already holds.
     pub fn peek_damage_event(&self) -> Option<TerminalDamage> {
         if self.damage.full {
             Some(TerminalDamage::Full)
-        } else if self.damage.lines.iter().any(|line| line.is_damaged()) {
+        } else if let Some(scroll) = self.damage.scroll {
+            Some(TerminalDamage::Scroll(scroll))
+        } else if self.damage.lines.iter().any(|line| line.is_damaged())
+            || self.damage.last_cursor != self.rendered_cursor_pos()
+        {
             Some(TerminalDamage::Partial)
-        } else if self.damage.last_cursor != self.grid.cursor.pos {
-            Some(TerminalDamage::CursorOnly)
         } else {
             None
         }
     }
 
+    /// Consume the frame's damage, to be called before the snapshot
+    /// that draws it. The consumer snapshots the cursor along with the
+    /// rows, so the position is painted once this frame is consumed;
+    /// without recording it `peek_damage_event` would report the move
+    /// forever. A cursor move marks no row: the row it left and the row
+    /// it is on did not change, and a renderer that shapes the cursor
+    /// cell as a run of its own rebuilds both from the rows it holds.
     #[inline]
     pub fn reset_damage(&mut self) {
+        if self.damage.full {
+            self.damage.view_offset = self.grid.display_offset();
+        }
         self.damage.reset();
-        // The consumer snapshots the cursor along with the rows, so the
-        // position is painted once this frame is consumed. Without this,
-        // `peek_damage_event` reports CursorOnly forever after the first
-        // cursor movement (`last_cursor` was only maintained by the
-        // legacy `damage()` path), so every PTY drain fires a redraw
-        // event even when nothing changed.
-        self.damage.last_cursor = self.grid.cursor.pos;
+        self.damage.last_cursor = self.rendered_cursor_pos();
+    }
+
+    /// Whether a synchronized update (mode 2026) is active, during which
+    /// the renderer should keep presenting the previous frame.
+    #[inline]
+    pub fn synchronized_output(&self) -> bool {
+        self.mode.contains(Mode::SYNC_UPDATE)
+    }
+
+    /// When the active synchronized update expires, if one is active.
+    #[inline]
+    pub fn sync_update_deadline(&self) -> Option<crate::time::Instant> {
+        if !self.synchronized_output() {
+            return None;
+        }
+        self.sync_update_started
+            .map(|started| started + SYNC_UPDATE_TIMEOUT)
+    }
+
+    /// Whether the active synchronized update has outlived its deadline.
+    #[inline]
+    pub fn sync_update_expired(&self, now: crate::time::Instant) -> bool {
+        self.sync_update_deadline()
+            .is_some_and(|deadline| deadline <= now)
+    }
+
+    /// End the active synchronized update, if any.
+    #[inline]
+    pub fn end_sync_update(&mut self) {
+        self.mode.remove(Mode::SYNC_UPDATE);
+        self.sync_update_started = None;
     }
 
     #[inline]
@@ -666,12 +960,14 @@ impl<U: EventListener> Crosswords<U> {
         let screen_lines = self.grid.screen_lines() as i32;
         let top = -display_offset;
 
-        let is_marked =
-            |line: i32| self.grid[Line(line)].semantic_prompt != SemanticPrompt::None;
-        // First row of a prompt run: marked, with an unmarked row (or
-        // the top of history) above it.
-        let is_prompt_start =
-            |line: i32| is_marked(line) && (line == -history || !is_marked(line - 1));
+        let mark = |line: i32| self.grid[Line(line)].semantic_prompt;
+        let is_prompt_start = |line: i32| match mark(line) {
+            SemanticPrompt::Prompt => true,
+            SemanticPrompt::PromptContinuation => {
+                line == -history || mark(line - 1) == SemanticPrompt::None
+            }
+            SemanticPrompt::None => false,
+        };
 
         let target = if forward {
             (top + 1..screen_lines).find(|line| is_prompt_start(*line))
@@ -692,17 +988,15 @@ impl<U: EventListener> Crosswords<U> {
         self.event_proxy
             .send_event(RioEvent::MouseCursorDirty, self.window_id);
 
-        // Clamp vi mode cursor to the viewport.
-        let viewport_start = -(self.grid.display_offset() as i32);
-        let viewport_end = viewport_start + self.grid.bottommost_line().0;
-        let vi_cursor_line = &mut self.vi_mode_cursor.pos.row.0;
-        *vi_cursor_line =
-            std::cmp::min(viewport_end, std::cmp::max(viewport_start, *vi_cursor_line));
+        self.clamp_vi_cursor_to_viewport();
         self.vi_mode_recompute_selection();
 
-        // Damage everything if display offset changed.
+        // Damage everything if display offset changed. This is a
+        // viewport operation from the UI thread, so no PTY drain will
+        // announce the damage; ask for the render here.
         if old_display_offset != self.grid.display_offset() {
             self.mark_fully_damaged();
+            self.request_render();
             // Scrolling changes image positions on screen
             if !self.graphics.kitty_placements.is_empty() {
                 self.graphics.kitty_graphics_dirty = true;
@@ -720,6 +1014,17 @@ impl<U: EventListener> Crosswords<U> {
     #[inline]
     pub fn bottommost_line(&self) -> Line {
         self.grid.bottommost_line()
+    }
+
+    /// Keeps the vi cursor on a row and column the viewport shows. The
+    /// viewport runs from the display offset into scrollback to the
+    /// bottom row of the grid minus that offset.
+    fn clamp_vi_cursor_to_viewport(&mut self) {
+        let viewport_top = Line(-(self.grid.display_offset() as i32));
+        let viewport_bottom = viewport_top + self.grid.bottommost_line();
+        let pos = &mut self.vi_mode_cursor.pos;
+        pos.row = std::cmp::max(std::cmp::min(pos.row, viewport_bottom), viewport_top);
+        pos.col = std::cmp::min(pos.col, self.grid.last_column());
     }
 
     #[inline]
@@ -772,6 +1077,7 @@ impl<U: EventListener> Crosswords<U> {
             if self.graphics.cell_width != size.square_width()
                 || self.graphics.cell_height != size.square_height()
             {
+                self.end_sync_update();
                 self.graphics.resize(&size);
                 let cell_w = self.graphics.cell_width.round() as usize;
                 let cell_h = self.graphics.cell_height.round() as usize;
@@ -814,6 +1120,7 @@ impl<U: EventListener> Crosswords<U> {
             info!("Crosswords::resize dimensions unchanged");
             return;
         }
+        self.end_sync_update();
         // Move vi mode cursor with the content.
         let history_size = self.history_size();
         let mut delta = num_lines as i32 - old_lines as i32;
@@ -865,14 +1172,7 @@ impl<U: EventListener> Crosswords<U> {
             self.selection = selection.rotate(&self.grid, &range, -delta);
         }
 
-        // Clamp vi cursor to viewport.
-        let vi_pos = self.vi_mode_cursor;
-        let viewport_top = Line(-(self.grid.display_offset() as i32));
-        let viewport_bottom = viewport_top + self.bottommost_line();
-        self.vi_mode_cursor.pos.row =
-            std::cmp::max(std::cmp::min(vi_pos.pos.row, viewport_bottom), viewport_top);
-        self.vi_mode_cursor.pos.col =
-            std::cmp::min(vi_pos.pos.col, self.grid.last_column());
+        self.clamp_vi_cursor_to_viewport();
 
         // Reset scrolling region.
         self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
@@ -1109,6 +1409,7 @@ impl<U: EventListener> Crosswords<U> {
 
         self.grid.cursor_cell().set_wrapline(true);
 
+        let semantic = self.grid.semantic;
         if self.grid.cursor.pos.row + 1 >= self.scroll_region.end {
             self.linefeed();
         } else {
@@ -1119,12 +1420,100 @@ impl<U: EventListener> Crosswords<U> {
         self.grid.cursor.pos.col = Column(0);
         self.grid.cursor.should_wrap = false;
         self.damage_cursor();
+
+        if semantic.content != crate::crosswords::square::SemanticContent::Output {
+            self.grid.semantic = semantic;
+            if semantic.content == crate::crosswords::square::SemanticContent::Prompt
+                || !semantic.clear_eol
+            {
+                let row = self.grid.cursor.pos.row;
+                self.grid[row].semantic_prompt =
+                    crate::crosswords::grid::row::SemanticPrompt::PromptContinuation;
+            }
+        }
+    }
+
+    #[inline]
+    fn semantic_line_feed(&mut self) {
+        use crate::crosswords::square::SemanticContent;
+
+        let state = &mut self.grid.semantic;
+        if state.content == SemanticContent::Output {
+            return;
+        }
+        if state.clear_eol {
+            state.content = SemanticContent::Output;
+            state.clear_eol = false;
+        } else {
+            let row = self.grid.cursor.pos.row;
+            self.grid[row].semantic_prompt =
+                crate::crosswords::grid::row::SemanticPrompt::PromptContinuation;
+        }
     }
 
     pub fn history_size(&self) -> usize {
         self.grid
             .total_lines()
             .saturating_sub(self.grid.screen_lines())
+    }
+
+    /// Route parser replies to the PTY's writer thread instead of the
+    /// event loop: each reply is handed to `sink` the moment the parser
+    /// produces it, so it keeps its place among everything else bound
+    /// for the PTY and is answered without crossing to the UI thread
+    /// and back. None by default: an embedder that feeds bytes itself
+    /// and has no PTY thread receives each reply as a `PtyWrite` event.
+    pub fn set_reply_sink(&mut self, sink: Option<ReplySink>) {
+        self.reply_sink = sink;
+    }
+
+    /// The configured palette, for answering color queries here; see
+    /// `dynamic_color_sequence`. Set at creation and whenever the
+    /// configuration changes it.
+    pub fn set_default_colors(&mut self, colors: crate::config::colors::term::List) {
+        self.default_colors = Some(colors);
+    }
+
+    /// Answer the program: handed to the PTY's writer, or sent as an
+    /// event for the owner of the terminal to write. While a query the
+    /// owner answers is outstanding, the event path keeps the order
+    /// between the two: the reply takes the owner's queue behind the
+    /// query, and counts as one more thing the owner has to pass back,
+    /// so the fence stays up until it has and no reply made here in
+    /// the meantime overtakes it.
+    fn reply(&mut self, text: String) {
+        match &self.reply_sink {
+            Some(sink) if self.ui_queries_pending == 0 => sink(text),
+            Some(_) => {
+                self.ui_query_sent();
+                self.event_proxy
+                    .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id)
+            }
+            None => self
+                .event_proxy
+                .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id),
+        }
+    }
+
+    /// A query only the owner of the terminal can answer went out as
+    /// an event: the clipboard, the text area in pixels, or a color
+    /// when no palette was given. Its answer comes back through the
+    /// owner's queue, so until [`Self::ui_query_answered`] says it has
+    /// every reply takes that queue too, and a reply the program sends
+    /// behind the query as a fence, in the same write or a later one,
+    /// is answered after it. The color queries are answered here
+    /// whenever the palette is known so the common fence idiom never
+    /// leaves the PTY's threads.
+    fn ui_query_sent(&mut self) {
+        self.ui_queries_pending = self.ui_queries_pending.saturating_add(1);
+    }
+
+    /// The owner answered, or declined, one outstanding query, or
+    /// passed back one reply that was routed through it; what it sent
+    /// is queued for the PTY ahead of any reply made from here on.
+    /// Called by the PTY's writer thread when that reaches it.
+    pub fn ui_query_answered(&mut self) {
+        self.ui_queries_pending = self.ui_queries_pending.saturating_sub(1);
     }
 
     /// Damage the entire line at the cursor position
@@ -1138,6 +1527,66 @@ impl<U: EventListener> Crosswords<U> {
     #[inline]
     pub fn damage_line(&mut self, line: usize) {
         self.damage.damage_line(line);
+    }
+
+    /// The cursor changed how it looks: DECTCEM showed or hid it, or
+    /// DECSCUSR or the blinking mode changed its shape or blinking. A
+    /// burst that does nothing else has to wake the renderer like any
+    /// other, which the line damage does; the event that announces the
+    /// change reaches the UI but marks nothing to draw, and goes to the
+    /// focused terminal rather than this one. The cursor row shapes
+    /// differently with the cursor on it, but it did not change: a
+    /// renderer that shapes the cursor cell as a run of its own rebuilds
+    /// it from the row it already holds, as for a cursor move, so no row
+    /// is copied.
+    fn damage_cursor_appearance(&mut self) {
+        self.damage_cursor_line();
+    }
+
+    /// Show the cursor as `shape`, blinking or not, damaging it only if
+    /// that is a change.
+    fn show_cursor_style(&mut self, shape: CursorShape, blinking: bool) {
+        if shape != self.cursor_shape || blinking != self.blinking_cursor {
+            self.cursor_shape = shape;
+            self.blinking_cursor = blinking;
+            self.damage_cursor_appearance();
+        }
+    }
+
+    /// Set the default cursor style, from the config. The cursor on
+    /// screen takes it only while it follows the defaults: a style a
+    /// program chose (an insert-mode beam) stays until it selects the
+    /// default again, which then is the new one. `blinking` unset is a
+    /// steady cursor that programs are free to make blink; set, it is
+    /// the default and mode 12 is ignored.
+    pub fn set_default_cursor_style(
+        &mut self,
+        shape: CursorShape,
+        blinking: Option<bool>,
+    ) {
+        self.default_cursor_shape = shape;
+        self.default_blinking_cursor = blinking.unwrap_or(false);
+        self.ignore_blink_mode = blinking.is_some();
+        let blinking = self.default_blinking_cursor;
+        if self.cursor_is_default {
+            self.show_cursor_style(shape, blinking);
+        }
+    }
+
+    /// Mark the visible rows of `range` for the next snapshot. A
+    /// selection or a highlight paints over rows without changing
+    /// their content, so nothing else would copy them again. Both the
+    /// row bits and the line damage are set: the bits pick the rows,
+    /// the line damage makes the frame a partial one.
+    pub fn damage_range_rows(&mut self, range: &SelectionRange) {
+        let display_offset = self.grid.display_offset() as i32;
+        let last_visible = self.grid.screen_lines() as i32 - 1;
+        let start = (range.start.row.0 + display_offset).max(0);
+        let end = (range.end.row.0 + display_offset).min(last_visible);
+        for viewport_line in start..=end {
+            self.grid[Line(viewport_line - display_offset)].dirty = true;
+            self.damage.damage_line(viewport_line as usize);
+        }
     }
 
     #[inline]
@@ -1180,7 +1629,9 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         // Check if there's any partial damage
-        if self.damage.lines.iter().any(|line| line.is_damaged()) {
+        if self.damage.scroll.is_some()
+            || self.damage.lines.iter().any(|line| line.is_damaged())
+        {
             return true;
         }
 
@@ -1209,16 +1660,22 @@ impl<U: EventListener> Crosswords<U> {
             .take()
             .and_then(|s| s.rotate(&self.grid, &region, -(lines as i32)));
 
-        // Scroll vi mode cursor.
+        // Scroll vi mode cursor. The region can reach below a viewport
+        // scrolled into history, so the cursor stops at the viewport's
+        // bottom row rather than the region's.
+        let viewport_bottom =
+            self.grid.bottommost_line() - self.grid.display_offset() as i32;
         let line = &mut self.vi_mode_cursor.pos.row;
         if region.start <= *line && region.end > *line {
             *line = std::cmp::min(*line + lines, region.end - 1);
+            *line = std::cmp::min(*line, viewport_bottom);
         }
 
         // Scroll between origin and bottom
         self.grid.sync_template_style();
-        self.grid.scroll_down(&region, lines);
-        self.mark_fully_damaged();
+        let offset = self.grid.display_offset();
+        let moved = self.grid.scroll_down_unmarked(&region, lines);
+        self.damage_scroll(&region, -(lines as i32), moved, offset);
         // Partial-region scrolls move grid-plane images with their
         // content (kitty placements float and are not adjusted).
         self.shift_atlas_placements_in_region(&region, lines as i64);
@@ -1246,20 +1703,7 @@ impl<U: EventListener> Crosswords<U> {
 
         self.grid.sync_template_style();
         let pinned_offset = self.grid.display_offset();
-        self.grid.scroll_up(&region, lines);
-
-        // A viewport pinned in scrollback normally absorbs the scroll:
-        // the offset grows and the same absolute rows stay on screen.
-        // At the history cap the offset clamps, the view slides, and
-        // every visible row changes while the region damage below only
-        // covers active-area lines. Nothing less than full damage is
-        // correct then.
-        if region.start == 0
-            && pinned_offset != 0
-            && self.grid.display_offset() != pinned_offset + lines
-        {
-            self.mark_fully_damaged();
-        }
+        let moved = self.grid.scroll_up_unmarked(&region, lines);
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -1272,15 +1716,7 @@ impl<U: EventListener> Crosswords<U> {
         if (top <= *line) && region.end > *line {
             *line = std::cmp::max(*line - lines, top);
         }
-        // Mark the scroll region as damaged; a full-screen region
-        // coalesces into full damage, like scroll_down_relative.
-        if region.start.0 == 0 && region.end.0 as usize == self.grid.screen_lines() {
-            self.mark_fully_damaged();
-        } else {
-            for line in region.start.0..region.end.0 {
-                self.damage.damage_line(line as usize);
-            }
-        }
+        self.damage_scroll(&region, lines as i32, moved, pinned_offset);
         if !self.graphics.kitty_placements.is_empty() {
             // Placements whose rows all scrolled off the ring expire,
             // like kitty: the image data survives for future
@@ -1304,6 +1740,90 @@ impl<U: EventListener> Crosswords<U> {
             self.shift_atlas_placements_in_region(&region, -(lines as i64));
         }
         self.expire_atlas_placements();
+    }
+
+    /// Record that the rows of `region` moved up by `delta` lines,
+    /// down when negative, as a move of viewport rows, with the display
+    /// offset at `before` until then. A move that is not one rotation of
+    /// one range damages the rows instead.
+    fn damage_scroll(
+        &mut self,
+        region: &Range<Line>,
+        delta: i32,
+        moved: bool,
+        before: usize,
+    ) {
+        if self.damage.full {
+            return;
+        }
+        if before != self.damage.view_offset {
+            self.mark_fully_damaged();
+            return;
+        }
+        let offset = self.grid.display_offset();
+        self.damage.view_offset = offset;
+        if !moved {
+            self.damage_region(region);
+            return;
+        }
+        let screen = self.grid.screen_lines();
+        let (start, end, delta) = if delta > 0 && region.start.0 == 0 && before != 0 {
+            let slid = delta - (offset - before) as i32;
+            if region.end.0 as usize + before < screen {
+                // A fixed row below the region is on screen: the rows
+                // above it slid while it stayed.
+                self.mark_fully_damaged();
+                return;
+            }
+            (0, screen, slid)
+        } else {
+            let start = region.start.0 as usize + offset;
+            if start >= screen {
+                return;
+            }
+            (start, (region.end.0 as usize + offset).min(screen), delta)
+        };
+        let scroll = match &mut self.damage.scroll {
+            None => self
+                .damage
+                .scroll
+                .insert(ScrollDamage { start, end, delta }),
+            Some(scroll) if scroll.start == start && scroll.end == end => {
+                scroll.delta += delta;
+                scroll
+            }
+            Some(_) => {
+                self.damage_view_rows(start, end);
+                return;
+            }
+        };
+        if scroll.delta.unsigned_abs() as usize >= end - start {
+            self.damage.scroll = None;
+            self.damage_view_rows(start, end);
+        }
+    }
+
+    fn damage_view_rows(&mut self, start: usize, end: usize) {
+        if start == 0 && end == self.grid.screen_lines() {
+            self.mark_fully_damaged();
+            return;
+        }
+        let offset = self.grid.display_offset() as i32;
+        for y in start..end {
+            self.grid[Line(y as i32 - offset)].dirty = true;
+            self.damage.damage_line(y);
+        }
+    }
+
+    fn damage_region(&mut self, region: &Range<Line>) {
+        if region.start.0 == 0 && region.end.0 as usize == self.grid.screen_lines() {
+            self.mark_fully_damaged();
+            return;
+        }
+        self.grid.mark_region_dirty(region);
+        for line in region.start.0..region.end.0 {
+            self.damage.damage_line(line as usize);
+        }
     }
 
     /// Drop sixel/iTerm2 placements whose rows all scrolled off the
@@ -1478,7 +1998,98 @@ impl<U: EventListener> Crosswords<U> {
         let c = self.grid.cursor.charsets[self.active_charset].map(c);
         self.grid.sync_template_style();
         let template = self.cell_template();
+        let template = self.bind_glyph(c, template);
         self.write_cell(c, template);
+    }
+
+    /// Glyph Protocol §6.3: a block codepoint printed while it has a
+    /// registration keeps that registration. The cell carries its
+    /// version in its extras (with the template's hyperlink, if any), so
+    /// registering or clearing the codepoint later changes only text
+    /// printed after it. Cells sharing a registration share one interned
+    /// extras slot, and the extras mark-and-sweep is what tells the
+    /// registry which replaced registrations are still shown.
+    #[cfg(feature = "graphics")]
+    fn bind_glyph(
+        &mut self,
+        c: char,
+        mut template: crate::crosswords::square::Square,
+    ) -> crate::crosswords::square::Square {
+        if !crate::ansi::glyph_protocol::in_registration_block(c as u32) {
+            return template;
+        }
+        let cp = c as u32;
+        let Some(version) = self
+            .glyph_registry
+            .as_ref()
+            .and_then(|registry| registry.bind(cp))
+        else {
+            return template;
+        };
+        // The common case, a cell with nothing else in its extras, is
+        // answered by the print cache.
+        let plain = template.extras_id().is_none();
+        if plain {
+            if let Some(id) = self.grid.extras_table.glyph_only(cp, version) {
+                template.set_extras_id(Some(id));
+                return template;
+            }
+        }
+        let mut extras = template
+            .extras_id()
+            .and_then(|id| self.grid.extras_table.get(id))
+            .cloned()
+            .unwrap_or_default();
+        extras.glyph = Some(version);
+        let id = self.grid.alloc_extras(extras);
+        if id != 0 {
+            template.set_extras_id(Some(id));
+            if plain {
+                self.grid.extras_table.set_glyph_only(cp, version, id);
+            }
+        }
+        template
+    }
+
+    #[cfg(not(feature = "graphics"))]
+    #[inline]
+    fn bind_glyph(
+        &mut self,
+        _c: char,
+        template: crate::crosswords::square::Square,
+    ) -> crate::crosswords::square::Square {
+        template
+    }
+
+    /// Whether printed block codepoints need binding, so the bulk print
+    /// paths, which write a whole run from one template, must hand them
+    /// to the scalar writer.
+    #[inline]
+    fn binds_glyphs(&self) -> bool {
+        #[cfg(feature = "graphics")]
+        {
+            self.glyph_registry.is_some()
+        }
+        #[cfg(not(feature = "graphics"))]
+        {
+            false
+        }
+    }
+
+    /// Drop the replaced registrations no cell shows any more, on either
+    /// screen, scrollback included (spec §9). Sweeps the extras tables
+    /// first so only cells that still exist count.
+    #[cfg(feature = "graphics")]
+    fn reclaim_glyphs(&mut self) {
+        let Some(registry) = self.glyph_registry.clone() else {
+            return;
+        };
+        self.grid.reclaim_extras();
+        self.inactive_grid.reclaim_extras();
+        let mut in_use: rustc_hash::FxHashSet<u32> = Default::default();
+        in_use.extend(self.grid.extras_table.glyph_versions());
+        in_use.extend(self.inactive_grid.extras_table.glyph_versions());
+        registry.retain_retired(|version| in_use.contains(&version));
     }
 
     /// Write an already-charset-mapped `c` into the cursor cell, taking a
@@ -1570,7 +2181,16 @@ impl<U: EventListener> Crosswords<U> {
     /// Append `c` to the cluster of the cell most recently written at
     /// the cursor (legacy zero-width semantics: `saturating_sub`
     /// column math, so a mark at column 0 targets column 0).
-    fn attach_to_prev_cell(&mut self, c: char) {
+    /// `true` when `c` was stored on the cell; `false` when it was
+    /// dropped (no base, or the cell is at its mark cap), so callers
+    /// can skip width changes that would describe a codepoint the cell
+    /// does not hold.
+    fn attach_to_prev_cell(&mut self, c: char) -> bool {
+        /// Most combining marks one cell keeps; later ones are dropped.
+        /// Bounds the memory one cell can hold (`e` U+0301 `ESC[65535b`).
+        /// No script stacks anywhere near this many marks on one base.
+        const MAX_ZEROWIDTH_PER_CELL: usize = 64;
+
         let mut column = self.grid.cursor.pos.col;
         if !self.grid.cursor.should_wrap {
             column.0 = column.saturating_sub(1);
@@ -1581,43 +2201,26 @@ impl<U: EventListener> Crosswords<U> {
             column.0 = column.saturating_sub(1);
         }
 
-        // A bg-only cell reuses the extras-id bits for its color
-        // channel: reading them as an id would clone an unrelated
-        // slot onto this cell, and writing one back would corrupt
-        // the color. A combining mark with no base character has
-        // nothing to attach to, so drop it.
+        // A bg-only cell has no base character to attach to.
         if !matches!(
             self.grid[row][column].content_tag(),
             crate::crosswords::square::ContentTag::Codepoint
         ) {
-            return;
+            return false;
         }
-        // Copy-on-write: slots are interned and shared; every
-        // cell written under one OSC 8 template references the
-        // same slot, so pushing into it in place would attach the
-        // mark to the whole hyperlink span. Clone, extend, and
-        // re-intern instead; the marked cell gets its own
-        // (marks + hyperlink) slot and its neighbors keep theirs.
-        let existing_id = self.grid[row][column].extras_id();
-        let mut extras = existing_id
-            .and_then(|id| self.grid.extras_table.get(id).cloned())
-            .unwrap_or_default();
-        extras.zerowidth.push(c);
-        let id = self.grid.alloc_extras(extras);
-        if id != 0 {
-            let cell = &mut self.grid[row][column];
-            cell.set_extras_id(Some(id));
-            cell.insert_cell_flag(CellFlags::GRAPHEME);
-            self.grid[row].has_extras = true;
-            // The attach mutated an already-painted cell and the input
-            // paths return without touching the write-path damage
-            // bookkeeping: record it here or the renderer never
-            // repaints the row (stale glyphs until a full redraw).
-            self.damage.damage_line(row.0 as usize);
+        let fresh = !self.grid[row][column].has_grapheme();
+        let line = &mut self.grid[row];
+        if !fresh && line.marks.get(column.0).len() >= MAX_ZEROWIDTH_PER_CELL {
+            return false;
         }
-        // id == 0: slot space exhausted. Keep the cell's existing
-        // extras (hyperlink, earlier marks) rather than erasing
-        // them; only the new mark is lost.
+        line.marks.push(column.0, c, fresh);
+        line[column].insert_cell_flag(CellFlags::GRAPHEME);
+        // The attach mutated an already-painted cell and the input
+        // paths return without touching the write-path damage
+        // bookkeeping: record it here or the renderer never
+        // repaints the row (stale glyphs until a full redraw).
+        self.damage.damage_line(row.0 as usize);
+        true
     }
 
     /// Mode-2027 cluster continuation. `true` means `c` was consumed:
@@ -1661,14 +2264,12 @@ impl<U: EventListener> Crosswords<U> {
         let mut prev = class_of(base);
         let mut state = start_state(prev);
         let mut last_cp = base;
-        if let Some(id) = cell.extras_id() {
-            if let Some(extras) = self.grid.extras_table.get(id) {
-                for &attached in &extras.zerowidth {
-                    let class = class_of(attached);
-                    let _ = is_break_lut(prev, class, &mut state);
-                    prev = class;
-                    last_cp = attached;
-                }
+        if cell.has_grapheme() {
+            for &attached in self.grid[row].marks.get(base_col) {
+                let class = class_of(attached);
+                let _ = is_break_lut(prev, class, &mut state);
+                prev = class;
+                last_cp = attached;
             }
         }
         if is_break_lut(prev, class_of(c), &mut state) {
@@ -1680,29 +2281,46 @@ impl<U: EventListener> Crosswords<U> {
         // width-bearing continuation makes the whole cluster wide
         // (the base already contributed one column); zero-width
         // continuations change nothing.
+        // The mark is stored first and the width follows only when it
+        // was: a dropped codepoint (cell at its mark cap) must not
+        // leave the cell widened for a modifier it does not hold, or
+        // the break state rebuilt from the cell would not match what
+        // was drawn.
+        // A codepoint that would widen a cell with no room to grow (the
+        // last column, with autowrap off) is dropped: kept, the cell would
+        // hold a grapheme wider than itself.
+        let widens = match c {
+            '\u{FE0F}' => vs_is_valid_base(last_cp, c),
+            '\u{FE0E}' => false,
+            _ => width > 0,
+        };
+        if widens && self.no_room_to_widen() {
+            return true;
+        }
         match c {
             '\u{FE0F}' => {
                 // A selector modifies the codepoint immediately before
                 // it, so validity is judged against the *last* codepoint
                 // of the cluster, not its base. The width helpers are
                 // no-ops when the cell is already in the target state.
-                if vs_is_valid_base(last_cp, c) {
+                if vs_is_valid_base(last_cp, c) && self.attach_to_prev_cell(c) {
                     self.widen_prev_cell();
-                    self.attach_to_prev_cell(c);
                 }
                 // Invalid selector: ignore. The cell is untouched, so
                 // the reconstructed state next time is identical.
             }
             '\u{FE0E}' => {
-                if vs_is_valid_base(last_cp, c) {
+                if vs_is_valid_base(last_cp, c) && self.attach_to_prev_cell(c) {
                     self.narrow_prev_cell();
-                    self.attach_to_prev_cell(c);
                 }
             }
-            _ if width == 0 => self.attach_to_prev_cell(c),
-            _ => {
-                self.widen_prev_cell();
+            _ if width == 0 => {
                 self.attach_to_prev_cell(c);
+            }
+            _ => {
+                if self.attach_to_prev_cell(c) {
+                    self.widen_prev_cell();
+                }
             }
         }
         true
@@ -1778,7 +2396,9 @@ impl<U: EventListener> Crosswords<U> {
         // U+10EEEE, so the check is still needed.
         if cp == crate::ansi::kitty_virtual::PLACEHOLDER as u32 {
             let row = self.grid.cursor.pos.row;
-            self.grid[row].kitty_virtual_placeholder = true;
+            self.grid[row].flags.insert(
+                crate::crosswords::grid::row::RowFlags::KITTY_VIRTUAL_PLACEHOLDER,
+            );
         }
 
         // A one-column grid can never hold a wide pair, and the wrap-for-room
@@ -1943,8 +2563,11 @@ impl<U: EventListener> Crosswords<U> {
                     .iter()
                     .fold(false, |acc, c| acc | c.needs_wide_cleanup());
                 if !needs_cleanup {
-                    for (pair, &cp) in
-                        cells.chunks_exact_mut(2).zip(&cps[idx..idx + take])
+                    for (pair, &cp) in cells
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(&cps[idx..idx + take])
                     {
                         let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
                         let mut wide = Square::from_template(template, c);
@@ -1991,6 +2614,10 @@ impl<U: EventListener> Crosswords<U> {
         t.set_style_id(self.grid.cursor.template.style_id());
         t.set_extras_id(self.grid.cursor.template.extras_id());
         t.set_cell_flags(self.grid.cursor.template.cell_flags());
+        let content = self.grid.semantic.content;
+        if content != crate::crosswords::square::SemanticContent::Output {
+            t.set_semantic_content(content);
+        }
         t
     }
 
@@ -2010,6 +2637,20 @@ impl<U: EventListener> Crosswords<U> {
             Wide::Spacer => col.checked_sub(1)?,
             _ => col,
         })
+    }
+
+    /// Whether the narrow cell before the cursor can't be widened: it's in
+    /// the last column, and with autowrap off it can't move to the next
+    /// row either.
+    fn no_room_to_widen(&self) -> bool {
+        !self.mode.contains(Mode::LINE_WRAP)
+            && self.prev_cell_col().is_some_and(|col| {
+                col + 1 >= self.grid.columns()
+                    && matches!(
+                        self.grid[self.grid.cursor.pos.row][Column(col)].wide(),
+                        Wide::Narrow
+                    )
+            })
     }
 
     /// Widen the narrow cell preceding the cursor into a wide pair,
@@ -2040,8 +2681,8 @@ impl<U: EventListener> Crosswords<U> {
             // (screen.c): turn
             // the trailing cell into a `LeadingSpacer` (signals "wide char
             // continues on next line"), wrap, and re-place the wide base
-            // on the new row, preserving the original cell's style and
-            // any extras (zerowidth combining chars attached before VS16).
+            // on the new row, preserving the original cell's style,
+            // extras and marks (combining chars attached before VS16).
             if !self.mode.contains(Mode::LINE_WRAP) {
                 return;
             }
@@ -2050,6 +2691,11 @@ impl<U: EventListener> Crosswords<U> {
             // it with a fresh `Square` and would otherwise lose the
             // codepoint, style, and extras_id we want to move.
             let base_snapshot = self.grid[row][Column(base_col)];
+            let base_marks = if base_snapshot.has_grapheme() {
+                self.grid[row].marks.remove(base_col)
+            } else {
+                Default::default()
+            };
 
             self.grid.cursor.pos.col = Column(base_col);
             self.grid.cursor.should_wrap = false;
@@ -2062,6 +2708,7 @@ impl<U: EventListener> Crosswords<U> {
             let mut moved = base_snapshot;
             moved.set_wide(Wide::Wide);
             self.grid[new_row][Column(0)] = moved;
+            self.grid[new_row].marks.set(0, base_marks);
             // IndexMut doesn't maintain the row hints; without them,
             // reclaim would sweep this cell's live slots.
             if moved.extras_id().is_some() {
@@ -2174,54 +2821,65 @@ impl<U: EventListener> Crosswords<U> {
         buf
     }
 
+    /// Copy the visible rows marked dirty into `dst`, or every visible
+    /// row when `damage` is full or the buffers are the wrong size,
+    /// marking each copied row dirty for the renderer, and resolve
+    /// their styles into `row_styles`.
+    ///
+    /// When rows of a scroll region moved since the last snapshot, and
+    /// this one is not full, `dst` and `row_styles` are rotated the same
+    /// way first and only the rows the move exposed, plus dirty ones,
+    /// are copied. The rotation is returned: a renderer that keeps
+    /// per-row output for `dst` rotates it too, or rebuilds every row.
     pub fn snapshot_visible(
         &mut self,
         damage: &crate::event::TerminalDamage,
         dst: &mut Vec<Row<Square>>,
         row_styles: &mut Vec<Vec<crate::crosswords::style::Style>>,
         extras: &mut rustc_hash::FxHashMap<u16, crate::crosswords::square::Extras>,
-    ) {
+    ) -> Option<ScrollDamage> {
         use crate::event::TerminalDamage;
         let (start, end) = self.visible_line_bounds();
         let count = (end - start) as usize;
+        let view_offset =
+            std::mem::replace(&mut self.damage.view_offset, self.grid.display_offset());
+        let scroll = match self.damage.take_rotation() {
+            Rotation::None => None,
+            Rotation::Rotate(scroll)
+                if view_offset == self.grid.display_offset() && scroll.end <= count =>
+            {
+                Some(scroll)
+            }
+            Rotation::Rotate(_) | Rotation::Lost => {
+                return self.snapshot_all(start, end, dst, row_styles, extras);
+            }
+        };
 
         let needs_full = matches!(damage, TerminalDamage::Full)
             || dst.len() != count
-            || row_styles.len() != count;
+            || row_styles.len() != count
+            || view_offset != self.grid.display_offset();
 
         // Styles are resolved to values per copied row, so the snapshot
         // holds no style ids at all: sweeps reusing ids, table growth,
         // and grid swaps can't affect rows copied on earlier frames.
         if needs_full {
-            dst.clear();
-            dst.reserve(count);
-            row_styles.resize_with(count, Vec::new);
-            extras.clear();
-            for (i, row_idx) in (start..end).enumerate() {
-                let src = &self.grid[Line(row_idx)];
-                let mut copied = src.clone();
-                copied.dirty = true;
-                dst.push(copied);
-                self.grid.resolve_row_styles(src, &mut row_styles[i]);
-                self.refresh_row_extras(src, extras);
-            }
-            for row_idx in start..end {
-                self.grid[Line(row_idx)].dirty = false;
-            }
-            return;
+            return self.snapshot_all(start, end, dst, row_styles, extras);
         }
 
-        // A Noop/CursorOnly frame normally has nothing to copy, but rows
-        // written after the damage event was consumed (e.g. a graphics
-        // insert racing a redraw) still carry their dirty bit. Fall
-        // through when any row is dirty so the snapshot can't go stale.
-        if matches!(damage, TerminalDamage::Noop | TerminalDamage::CursorOnly) {
-            let any_dirty = (0..count as i32).any(|y| self.grid[Line(start + y)].dirty);
-            if !any_dirty {
-                return;
+        if let Some(scroll) = scroll {
+            scroll.rotate(dst);
+            scroll.rotate(row_styles);
+            for y in scroll.exposed() {
+                self.grid[Line(start + y as i32)].dirty = true;
             }
         }
 
+        // One walk over the viewport: a dirty row is copied and its bit
+        // cleared as it is passed. A Noop/CursorOnly frame normally has
+        // nothing to copy, but rows written after the damage event was
+        // consumed (e.g. a graphics insert racing a redraw) still carry
+        // their bit and are copied here, so the snapshot can't go stale.
         #[allow(clippy::needless_range_loop)]
         for y in 0..count {
             let row_idx = start + y as i32;
@@ -2233,21 +2891,47 @@ impl<U: EventListener> Crosswords<U> {
             dst[y].dirty = true;
             self.grid.resolve_row_styles(src, &mut row_styles[y]);
             self.refresh_row_extras(src, extras);
-        }
-        for row_idx in start..end {
             self.grid[Line(row_idx)].dirty = false;
         }
+        scroll
+    }
+
+    /// Copy every visible row, `start..end` in grid lines.
+    fn snapshot_all(
+        &mut self,
+        start: i32,
+        end: i32,
+        dst: &mut Vec<Row<Square>>,
+        row_styles: &mut Vec<Vec<crate::crosswords::style::Style>>,
+        extras: &mut rustc_hash::FxHashMap<u16, crate::crosswords::square::Extras>,
+    ) -> Option<ScrollDamage> {
+        let count = (end - start) as usize;
+        // Output that scrolls a screen or more between frames lands
+        // here on every frame. The rows already in `dst`
+        // keep their buffers: `copy_from` writes into them, and only
+        // slots that do not exist yet allocate.
+        dst.truncate(count);
+        dst.reserve(count - dst.len());
+        row_styles.resize_with(count, Vec::new);
+        extras.clear();
+        for (i, row_idx) in (start..end).enumerate() {
+            let src = &self.grid[Line(row_idx)];
+            match dst.get_mut(i) {
+                Some(row) => row.copy_from(src),
+                None => dst.push(src.clone()),
+            }
+            dst[i].dirty = true;
+            self.grid.resolve_row_styles(src, &mut row_styles[i]);
+            self.refresh_row_extras(src, extras);
+            self.grid[Line(row_idx)].dirty = false;
+        }
+        None
     }
 
     /// Insert (overwriting) every extras id referenced by `row`'s
-    /// cells into `extras`. Overwrite semantics are deliberate — when
-    /// Live slots are immutable under interning (writers copy-on-
-    // write into fresh ids), so an overwrite here only ever swaps
-    // which immutable content a row's ids resolve to.
-    /// zerowidth combining codepoint appended to an existing cell),
-    /// the cell's row is marked dirty by the surrounding `IndexMut`
-    /// write, so any other rows referencing the same id pick up the
-    /// fresh data on this row's refresh.
+    /// cells into `extras`. Live slots are immutable under interning
+    /// (writers copy-on-write into fresh ids), so an overwrite here only
+    /// ever swaps which immutable content a row's ids resolve to.
     fn refresh_row_extras(
         &self,
         row: &Row<Square>,
@@ -2351,8 +3035,46 @@ impl<U: EventListener> Crosswords<U> {
         )
     }
 
+    /// Tell the terminal whether it has keyboard focus. Returns the
+    /// report the program is owed, CSI I (gained) or CSI O (lost), when
+    /// this is a change and the program asked for focus events (DECSET
+    /// 1004); the host writes it on its input path, so it keeps its order
+    /// against the keys typed around it. A terminal starts unfocused. To
+    /// a program, a pane in a background tab or split is unfocused, so
+    /// hosts call this for their own pane switches as well as for the
+    /// window.
+    #[must_use]
+    pub fn set_focus(&mut self, focused: bool) -> Option<&'static str> {
+        if self.focused == focused {
+            return None;
+        }
+        self.focused = focused;
+        self.mode
+            .contains(Mode::FOCUS_IN_OUT)
+            .then(|| focus_report(focused))
+    }
+
+    /// The focus report for the current state, for a host answering
+    /// [`RioEvent::FocusReport`] under the terminal lock.
+    pub fn focus_report(&self) -> &'static str {
+        focus_report(self.focused)
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The colors Sixel images share, which the next one starts from
+    /// (with private ones off, `CSI ? 1070 l`). For a terminal rebuilt
+    /// from a snapshot, which has no way to carry them.
+    pub fn sixel_palette(&self) -> Option<&[ColorRgb]> {
+        self.graphics.sixel_shared_palette.as_deref()
+    }
+
+    /// Set the colors the next Sixel image starts from
+    /// ([`Crosswords::sixel_palette`]).
+    pub fn set_sixel_palette(&mut self, palette: Option<Vec<ColorRgb>>) {
+        self.graphics.sixel_shared_palette = palette;
     }
 
     #[inline]
@@ -2360,20 +3082,19 @@ impl<U: EventListener> Crosswords<U> {
         let mut content = self.cursor_shape;
         let vi_mode = self.mode.contains(Mode::VI);
         let scroll = self.display_offset() as i32;
-        let mut pos = if vi_mode {
-            let mut vi_cursor_pos = self.vi_mode_cursor.pos;
-            if scroll > 0 {
-                vi_cursor_pos.row += scroll;
-            }
-            vi_cursor_pos
-        } else {
-            if scroll != 0 {
-                content = CursorShape::Hidden;
-            }
-            self.grid.cursor.pos
-        };
+        // The spacer check reads the grid, so it looks at the grid
+        // position before the row is shifted into viewport coordinates:
+        // in vi mode the cursor can be on a scrollback row.
+        let mut pos = self.rendered_cursor_pos();
         if matches!(self.grid[pos].wide(), Wide::Spacer) {
             pos.col -= 1;
+        }
+        if vi_mode {
+            if scroll > 0 {
+                pos.row += scroll;
+            }
+        } else if scroll != 0 {
+            content = CursorShape::Hidden;
         }
 
         // If the cursor is hidden then set content as hidden
@@ -2382,6 +3103,35 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         CursorState { pos, content }
+    }
+
+    /// CUU, CUD, CNL and CPL: move the cursor by `delta` rows, relative
+    /// to where it is (never through `goto`, which adds the origin-mode
+    /// offset to an absolute row). Like xterm, the move stops at the
+    /// scroll region's top margin when the cursor starts at or below it,
+    /// and at the bottom margin when it starts at or above it, whether
+    /// or not origin mode is set; otherwise at the screen's edge.
+    fn move_vertically(&mut self, delta: i32, col: Column) {
+        let row = self.grid.cursor.pos.row;
+        let (top, bottom) = if delta < 0 {
+            let top = self.scroll_region.start;
+            (if row >= top { top } else { Line(0) }, row)
+        } else {
+            let bottom = self.scroll_region.end - 1;
+            let bottom = if row <= bottom {
+                bottom
+            } else {
+                self.grid.bottommost_line()
+            };
+            (row, bottom)
+        };
+
+        self.damage_cursor();
+        // (Not `clamp`, which panics if a stale row were past `bottom`.)
+        self.grid.cursor.pos.row = (row + delta).min(bottom).max(top);
+        self.grid.cursor.pos.col = std::cmp::min(col, self.grid.last_column());
+        self.damage_cursor();
+        self.grid.cursor.should_wrap = false;
     }
 
     pub fn swap_alt(&mut self) {
@@ -2419,8 +3169,11 @@ impl<U: EventListener> Crosswords<U> {
                     .set_extras_id(new_id.filter(|&id| id != 0));
             }
 
+            self.inactive_grid.semantic = Default::default();
+
             // Drop information about the primary screens saved cursor.
             self.grid.saved_cursor = self.grid.cursor.clone();
+            self.grid.saved_origin = self.mode.contains(Mode::ORIGIN);
 
             // Reset alternate screen contents.
             self.inactive_grid.sync_template_style();
@@ -2454,9 +3207,24 @@ impl<U: EventListener> Crosswords<U> {
             &mut self.inactive_keyboard_mode_idx,
         );
 
+        // Each screen has its own kitty keyboard stack; `mode` mirrors
+        // the active screen's top entry, so follow the swap.
+        let flags = self.keyboard_mode_stack[self.keyboard_mode_idx];
+        self.mode &= !Mode::KITTY_KEYBOARD_PROTOCOL;
+        self.mode |= Mode::from(KeyboardModes::from_bits_truncate(flags));
+
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= Mode::ALT_SCREEN;
+        // Leaving the alt screen restores the cursor saved on entering it
+        // (the primary's own, which nothing moved), origin mode with it:
+        // an alt-screen program's DECOM doesn't outlive it.
+        if !self.mode.contains(Mode::ALT_SCREEN) {
+            self.mode.set(Mode::ORIGIN, self.grid.saved_origin);
+        }
         self.selection = None;
+        // The vi cursor may be on a scrollback row the alt screen does
+        // not have, or below a primary viewport scrolled into history.
+        self.clamp_vi_cursor_to_viewport();
 
         // Swap kitty graphics state per screen so each screen owns its
         // own image cache, placements, number map, and virtual placements.
@@ -2497,7 +3265,7 @@ impl<U: EventListener> Crosswords<U> {
                 ty: SelectionType::Lines,
                 ..
             }) => {
-                res = self.bounds_to_string(start, end) + "\n";
+                res = self.bounds_text(start, end, true);
             }
             _ => {
                 res = self.bounds_to_string(start, end);
@@ -2508,8 +3276,16 @@ impl<U: EventListener> Crosswords<U> {
     }
 
     pub fn bounds_to_string(&self, start: Pos, end: Pos) -> String {
-        let mut text = String::new();
-        let mut blank_rows: usize = 0;
+        self.bounds_text(start, end, false)
+    }
+
+    /// [`bounds_to_string`](Self::bounds_to_string), ending in a newline
+    /// with `newline`: put in before the buffer gives back its spare room,
+    /// which appending it after would take again (and double).
+    fn bounds_text(&self, start: Pos, end: Pos, newline: bool) -> String {
+        // About half a row of text per row.
+        let rows = (end.row.0 - start.row.0).max(0) as usize + 1;
+        let mut text = String::with_capacity(rows * (self.grid.columns() / 2 + 1));
         let mut blank_cells: usize = 0;
         let last_col = self.grid.last_column();
 
@@ -2530,9 +3306,10 @@ impl<U: EventListener> Crosswords<U> {
                 blank_cells = 0;
             }
 
-            let mut row_text = String::new();
+            // The row goes straight into `text`, which it leaves as it was
+            // unless it has content.
             let had_content = self.append_cells(
-                &mut row_text,
+                &mut text,
                 line,
                 start_col..end_col,
                 line == end.row,
@@ -2540,17 +3317,11 @@ impl<U: EventListener> Crosswords<U> {
             );
 
             if !had_content {
-                // Defer entirely-blank rows; trailing blank rows get dropped.
-                blank_rows += 1;
+                // A blank row is one line break; trailing ones are trimmed
+                // below.
+                text.push('\n');
                 continue;
             }
-
-            for _ in 0..blank_rows {
-                text.push('\n');
-            }
-            blank_rows = 0;
-
-            text.push_str(&row_text);
 
             let cur_wraps = self.grid[line][last_col].wrapline();
             if end_col >= last_col && !cur_wraps {
@@ -2559,7 +3330,14 @@ impl<U: EventListener> Crosswords<U> {
             }
         }
 
-        text.strip_suffix('\n').map(str::to_owned).unwrap_or(text)
+        // Trailing blank rows, and the last row's line break. (No cell
+        // holds a line break, so every trailing one is one of those.)
+        text.truncate(text.trim_end_matches('\n').len());
+        if newline {
+            text.push('\n');
+        }
+        formatter::shrink_slack(&mut text);
+        text
     }
 
     /// Convert a single line in the grid to a String. Used by Block selection;
@@ -2610,7 +3388,25 @@ impl<U: EventListener> Crosswords<U> {
         }
 
         let mut tab_mode = false;
-        for column in (cols.start.0..line_length.0).map(Column::from) {
+        let cells = &grid_line[..];
+        let mut next = cols.start.0;
+        while next < line_length.0 {
+            // Most cells are narrow ASCII with nothing attached: their
+            // bytes in one go (blanks buffered, as below).
+            if !tab_mode {
+                let run = formatter::ascii_text_run(
+                    text,
+                    &cells[next..line_length.0],
+                    blank_cells,
+                    &mut had_content,
+                );
+                next += run;
+                if next == line_length.0 {
+                    break;
+                }
+            }
+            let column = Column(next);
+            next += 1;
             let cell = &grid_line[column];
 
             // Skip over cells until next tab-stop once a tab was found.
@@ -2631,7 +3427,7 @@ impl<U: EventListener> Crosswords<U> {
             }
 
             let c = cell.c();
-            let has_extras = cell.has_extras();
+            let has_extras = cell.has_extras() || cell.has_grapheme();
 
             // Buffer blank cells. They only get emitted as real spaces if a
             // non-blank cell follows (on this row or a wrap continuation).
@@ -2646,27 +3442,25 @@ impl<U: EventListener> Crosswords<U> {
             *blank_cells = 0;
 
             text.push(c);
-            if let Some(extras_id) = cell.extras_id_checked() {
-                if let Some(extras) = self.grid.extras_table.get(extras_id) {
-                    for c in &extras.zerowidth {
-                        text.push(*c);
-                    }
-                }
+            if cell.has_grapheme() {
+                text.extend(grid_line.marks.get(column.0));
             }
             had_content = true;
         }
 
         // If wide char is not part of the selection, but leading spacer is, include it.
+        // The wide character went on to the next row.
         if line_length == self.grid.columns()
             && line_length.0 >= 2
             && matches!(grid_line[line_length - 1].wide(), Wide::LeadingSpacer)
             && include_wrapped_wide
+            && line < self.grid.bottommost_line()
         {
             for _ in 0..*blank_cells {
                 text.push(' ');
             }
             *blank_cells = 0;
-            text.push(self.grid[line - 1i32][Column(0)].c());
+            text.push(self.grid[line + 1i32][Column(0)].c());
             had_content = true;
         }
 
@@ -2737,6 +3531,16 @@ impl<U: EventListener> Crosswords<U> {
     }
 }
 
+/// The answer to an OSC 4, 10, 11 or 12 color query: `prefix` is the
+/// query's own leading parameters, each channel is repeated to the
+/// 16 bit form programs expect.
+fn color_reply(prefix: &str, color: ColorRgb, terminator: &str) -> String {
+    format!(
+        "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
+        prefix, color.r, color.g, color.b, terminator
+    )
+}
+
 impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn set_mode(&mut self, mode: AnsiMode) {
@@ -2788,13 +3592,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             AnsiMode::Unknown(_) => ModeState::NotSupported,
         };
 
-        self.event_proxy.send_event(
-            RioEvent::PtyWrite(
-                self.route_id,
-                format!("\x1b[{};{}$y", mode.raw(), state as u8,),
-            ),
-            self.window_id,
-        );
+        self.reply(format!("\x1b[{};{}$y", mode.raw(), state as u8,));
     }
 
     #[inline]
@@ -2834,7 +3632,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     self.swap_alt();
                 }
             }
-            NamedPrivateMode::ShowCursor => self.mode.insert(Mode::SHOW_CURSOR),
+            NamedPrivateMode::ShowCursor => {
+                if !self.mode.contains(Mode::SHOW_CURSOR) {
+                    self.mode.insert(Mode::SHOW_CURSOR);
+                    self.damage_cursor_appearance();
+                }
+            }
             NamedPrivateMode::CursorKeys => self.mode.insert(Mode::APP_CURSOR),
             // Mouse protocols are mutually exclusive.
             NamedPrivateMode::ReportX10MouseClicks => {
@@ -2861,7 +3664,20 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 self.event_proxy
                     .send_event(RioEvent::MouseCursorDirty, self.window_id);
             }
-            NamedPrivateMode::ReportFocusInOut => self.mode.insert(Mode::FOCUS_IN_OUT),
+            NamedPrivateMode::ReportFocusInOut => {
+                // The program learns where it stands right away: one
+                // started in a background pane would otherwise believe
+                // it is focused until the user looks away from it. A
+                // repeat of the enable, as editors send after a shell
+                // escape, is not news.
+                if !self.mode.contains(Mode::FOCUS_IN_OUT) {
+                    self.mode.insert(Mode::FOCUS_IN_OUT);
+                    self.event_proxy.send_event(
+                        RioEvent::FocusReport(self.route_id, self.focused),
+                        self.window_id,
+                    );
+                }
+            }
             NamedPrivateMode::BracketedPaste => self.mode.insert(Mode::BRACKETED_PASTE),
             // Mouse encodings are mutually exclusive.
             NamedPrivateMode::SgrMouse => {
@@ -2874,15 +3690,28 @@ impl<U: EventListener> Handler for Crosswords<U> {
             }
             NamedPrivateMode::AlternateScroll => self.mode.insert(Mode::ALTERNATE_SCROLL),
             NamedPrivateMode::LineWrap => self.mode.insert(Mode::LINE_WRAP),
-            NamedPrivateMode::Origin => self.mode.insert(Mode::ORIGIN),
+            NamedPrivateMode::Origin => {
+                // Setting or resetting DECOM homes the cursor (vttest;
+                // xterm and kitty do the same): to the region's
+                // top-left while it's set, the screen's once it's reset.
+                self.mode.insert(Mode::ORIGIN);
+                self.goto(Line(0), Column(0));
+            }
             NamedPrivateMode::ColumnMode => self.deccolm(),
-            NamedPrivateMode::BlinkingCursor => {
-                self.blinking_cursor = true;
+            NamedPrivateMode::BlinkingCursor if !self.ignore_blink_mode => {
+                if !self.blinking_cursor {
+                    self.blinking_cursor = true;
+                    self.damage_cursor_appearance();
+                }
                 self.event_proxy
                     .send_event(RioEvent::CursorBlinkingChange, self.window_id);
             }
+            NamedPrivateMode::BlinkingCursor => {}
             NamedPrivateMode::GraphemeCluster => self.mode.insert(Mode::GRAPHEME_CLUSTER),
-            NamedPrivateMode::SyncUpdate => (),
+            NamedPrivateMode::SyncUpdate => {
+                self.mode.insert(Mode::SYNC_UPDATE);
+                self.sync_update_started = Some(crate::time::Instant::now());
+            }
         }
     }
 
@@ -2924,7 +3753,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     self.swap_alt();
                 }
             }
-            NamedPrivateMode::ShowCursor => self.mode.remove(Mode::SHOW_CURSOR),
+            NamedPrivateMode::ShowCursor => {
+                if self.mode.contains(Mode::SHOW_CURSOR) {
+                    self.mode.remove(Mode::SHOW_CURSOR);
+                    self.damage_cursor_appearance();
+                }
+            }
             NamedPrivateMode::CursorKeys => self.mode.remove(Mode::APP_CURSOR),
             // The mouse protocols are one setting, so resetting any of them
             // turns reporting off. There is no protocol underneath to fall
@@ -2943,15 +3777,22 @@ impl<U: EventListener> Handler for Crosswords<U> {
             NamedPrivateMode::Utf8Mouse => self.mode.remove(Mode::UTF8_MOUSE),
             NamedPrivateMode::AlternateScroll => self.mode.remove(Mode::ALTERNATE_SCROLL),
             NamedPrivateMode::LineWrap => self.mode.remove(Mode::LINE_WRAP),
-            NamedPrivateMode::Origin => self.mode.remove(Mode::ORIGIN),
+            NamedPrivateMode::Origin => {
+                self.mode.remove(Mode::ORIGIN);
+                self.goto(Line(0), Column(0));
+            }
             NamedPrivateMode::ColumnMode => self.deccolm(),
-            NamedPrivateMode::BlinkingCursor => {
-                self.blinking_cursor = false;
+            NamedPrivateMode::BlinkingCursor if !self.ignore_blink_mode => {
+                if self.blinking_cursor {
+                    self.blinking_cursor = false;
+                    self.damage_cursor_appearance();
+                }
                 self.event_proxy
                     .send_event(RioEvent::CursorBlinkingChange, self.window_id);
             }
+            NamedPrivateMode::BlinkingCursor => {}
             NamedPrivateMode::GraphemeCluster => self.mode.remove(Mode::GRAPHEME_CLUSTER),
-            NamedPrivateMode::SyncUpdate => (),
+            NamedPrivateMode::SyncUpdate => self.end_sync_update(),
         }
     }
 
@@ -3007,19 +3848,15 @@ impl<U: EventListener> Handler for Crosswords<U> {
                         ModeState::Reset
                     }
                 }
-                NamedPrivateMode::SyncUpdate => ModeState::Reset,
+                NamedPrivateMode::SyncUpdate => {
+                    self.mode.contains(Mode::SYNC_UPDATE).into()
+                }
                 NamedPrivateMode::ColumnMode => ModeState::NotSupported,
             },
             PrivateMode::Unknown(_) => ModeState::NotSupported,
         };
 
-        self.event_proxy.send_event(
-            RioEvent::PtyWrite(
-                self.route_id,
-                format!("\x1b[?{};{}$y", mode.raw(), state as u8,),
-            ),
-            self.window_id,
-        );
+        self.reply(format!("\x1b[?{};{}$y", mode.raw(), state as u8,));
     }
 
     #[inline]
@@ -3029,17 +3866,28 @@ impl<U: EventListener> Handler for Crosswords<U> {
             prefix, index
         );
 
+        // The program's own override first, then the configured color.
+        // The cursor color is reported only when the program set it.
+        let color = match self.colors()[index] {
+            Some(color) => Some(ColorRgb::from_color_arr(color)),
+            None if index == NamedColor::Cursor as usize => return,
+            None => self
+                .default_colors
+                .map(|colors| ColorRgb::from_color_arr(colors[index])),
+        };
+        if let Some(color) = color {
+            self.reply(color_reply(&prefix, color, terminator));
+            return;
+        }
+
+        // No palette here: the owner of the terminal answers.
         let terminator = terminator.to_owned();
+        self.ui_query_sent();
         self.event_proxy.send_event(
             RioEvent::ColorRequest(
                 self.route_id,
                 index,
-                Arc::new(move |color| {
-                    format!(
-                        "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
-                        prefix, color.r, color.g, color.b, terminator
-                    )
-                }),
+                Arc::new(move |color| color_reply(&prefix, color, &terminator)),
             ),
             self.window_id,
         );
@@ -3095,19 +3943,16 @@ impl<U: EventListener> Handler for Crosswords<U> {
         trace!("Moving backward {} tabs", count);
 
         for _ in 0..count {
-            let mut col = self.grid.cursor.pos.col;
-
+            let col = self.grid.cursor.pos.col.0;
             if col == 0 {
                 break;
             }
-
-            for i in (0..(col.0)).rev() {
-                if self.tabs[Column(i)] {
-                    col = Column(i);
-                    break;
-                }
-            }
-            self.grid.cursor.pos.col = col;
+            // The tab stop before the cursor, or the first column when
+            // there's none. Moving drops a pending wrap, as any cursor
+            // move back does.
+            let stop = (0..col).rev().find(|&i| self.tabs[Column(i)]).unwrap_or(0);
+            self.grid.cursor.pos.col = Column(stop);
+            self.grid.cursor.should_wrap = false;
         }
 
         let line = self.grid.cursor.pos.row.0 as usize;
@@ -3139,22 +3984,22 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn move_up(&mut self, rows: usize) {
-        self.goto(self.grid.cursor.pos.row - rows, self.grid.cursor.pos.col)
+        self.move_vertically(-(rows as i32), self.grid.cursor.pos.col);
     }
 
     #[inline]
     fn move_down(&mut self, rows: usize) {
-        self.goto(self.grid.cursor.pos.row + rows, self.grid.cursor.pos.col)
+        self.move_vertically(rows as i32, self.grid.cursor.pos.col);
     }
 
     #[inline]
     fn move_down_and_cr(&mut self, rows: usize) {
-        self.goto(self.grid.cursor.pos.row + rows, Column(0))
+        self.move_vertically(rows as i32, Column(0));
     }
 
     #[inline]
     fn move_up_and_cr(&mut self, lines: usize) {
-        self.goto(self.grid.cursor.pos.row - lines, Column(0))
+        self.move_vertically(-(lines as i32), Column(0));
     }
 
     #[inline]
@@ -3212,9 +4057,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.split_wide_seam(line, end.0, blank);
         let row = &mut self.grid[line];
         row.has_styles |= blank.carries_style();
-        for cell in &mut row[start..end] {
-            *cell = blank;
-        }
+        row.fill_cells(start.0, end.0, blank);
         self.clip_atlas_placements(line.0, line.0 + 1, start.0, end.0);
         if !self.graphics.kitty_placements.is_empty() {
             self.graphics.kitty_graphics_dirty = true;
@@ -3231,27 +4074,15 @@ impl<U: EventListener> Handler for Crosswords<U> {
         let count = std::cmp::min(count, columns);
 
         let start = self.grid.cursor.pos.col.0;
-        let end = std::cmp::min(start + count, columns - 1);
-        let num_cells = columns - end;
 
         let line = self.grid.cursor.pos.row;
         self.damage.damage_line(line.0 as usize);
         self.split_wide_seam(line, start, blank);
         self.split_wide_seam(line, (start + count).min(columns), blank);
         self.split_wide_seam(line, columns, blank);
-        self.grid[line].has_styles |= blank.carries_style();
-        let row = &mut self.grid[line][..];
-
-        for offset in 0..num_cells {
-            row.swap(start + offset, end + offset);
-        }
-
-        // Clear last `count` cells in the row. If deleting 1 char, need to delete
-        // 1 cell.
-        let end = columns - count;
-        for cell in &mut row[end..] {
-            *cell = blank;
-        }
+        let row = &mut self.grid[line];
+        row.has_styles |= blank.carries_style();
+        row.delete_cells(start, count, blank);
         // Image cells in the shifted tail stop showing their slices
         // (placement-model approximation, like other placement-based
         // terminals).
@@ -3302,18 +4133,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
             }
         }
 
-        self.grid[line].has_styles |= blank.carries_style();
-        let row = &mut self.grid[line][..];
-
-        for offset in (0..num_cells).rev() {
-            row.swap(destination + offset, source.0 + offset);
-        }
-
-        // Squares were just moved out toward the end of the line;
-        // fill in between source and dest with blanks.
-        for cell in &mut row[source.0..destination] {
-            *cell = blank;
-        }
+        let row = &mut self.grid[line];
+        row.has_styles |= blank.carries_style();
+        row.insert_cells(source.0, count, blank);
         // Placement-model approximation: image cells from the insert
         // point onward stop showing their slices.
         let columns = self.grid.columns();
@@ -3339,7 +4161,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
             std::mem::swap(&mut self.grid, &mut self.inactive_grid);
         }
         self.active_charset = Default::default();
+        self.cursor_is_default = true;
         self.cursor_shape = self.default_cursor_shape;
+        self.blinking_cursor = self.default_blinking_cursor;
         self.grid.reset();
         self.inactive_grid.reset();
         self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
@@ -3366,15 +4190,32 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // sixel/iTerm2) and dispatch the queued texture removals.
         self.graphics.clear_all_kitty_state();
         self.send_graphics_updates();
+        // Glyph Protocol §6.4: a full reset clears every registration.
+        // Both screens and the scrollback were just erased, so no text
+        // shows a replaced one either.
+        #[cfg(feature = "graphics")]
+        if let Some(registry) = self.glyph_registry.as_ref() {
+            registry.reset();
+        }
 
         // Preserve vi mode across resets.
         self.mode &= Mode::VI;
+        self.sync_update_started = None;
         self.mode.insert(Mode::default());
         self.mode
             .set(Mode::GRAPHEME_CLUSTER, self.grapheme_clustering_default);
 
         self.event_proxy
             .send_event(RioEvent::CursorBlinkingChange, self.window_id);
+        // A running command survives the reset: a program that ends
+        // with RIS still gets its `D` from the shell afterwards.
+        // RIS drops every OSC 7501 record (DECSTR does not).
+        if std::mem::take(&mut self.program_status_seen) {
+            self.event_proxy.send_event(
+                RioEvent::ProgramStatus(crate::event::ProgramStatusEvent::Reset),
+                self.window_id,
+            );
+        }
         self.mark_fully_damaged();
     }
 
@@ -3478,46 +4319,161 @@ impl<U: EventListener> Handler for Crosswords<U> {
             .send_event(RioEvent::ProgressReport(report), self.window_id);
     }
 
-    fn set_current_directory(&mut self, path: std::path::PathBuf) {
-        trace!("Setting working directory {:?}", path);
-        if self.current_directory.as_deref() == Some(path.as_path()) {
+    fn set_program_status(&mut self, status: crate::event::ProgramStatus) {
+        if !self.program_status_enabled {
             return;
         }
-        self.current_directory = Some(path);
+        self.program_status_seen = true;
+        self.event_proxy.send_event(
+            RioEvent::ProgramStatus(crate::event::ProgramStatusEvent::Report(status)),
+            self.window_id,
+        );
+    }
+
+    fn report_program_status_support(&mut self, terminator: &str) {
+        if !self.program_status_enabled {
+            return;
+        }
+        // The reply only ever carries this fixed list, never anything a
+        // program reported (the spec forbids echoing report contents).
+        let text = format!(
+            "\x1b]7501;{}{terminator}",
+            crate::event::PROGRAM_STATUS_QUERY_REPLY
+        );
+        self.reply(text);
+    }
+
+    fn prompt_start(&mut self) {
+        // A running command stays open across `A`: a program that
+        // draws prompts of its own (a shell on an `ssh` host, a nested
+        // shell) must not make the shell's eventual `D` go unreported.
+        // Its own `C`/`D` pairs restart and close the clock as usual.
+        if !self.program_status_seen {
+            return;
+        }
+        self.event_proxy.send_event(
+            RioEvent::ProgramStatus(crate::event::ProgramStatusEvent::PromptStart),
+            self.window_id,
+        );
+    }
+
+    fn command_start(&mut self) {
+        // A repeated `C` restarts the clock: the latest output mark is
+        // the one whose `D` will follow.
+        self.command_started_at = Some(crate::time::Instant::now());
+    }
+
+    fn command_end(&mut self, exit_status: Option<i32>) {
+        // Without a `C` there is no command to report: the shell is
+        // closing a command line it never ran, or marks only ends.
+        let Some(started) = self.command_started_at.take() else {
+            return;
+        };
+        self.event_proxy.send_event(
+            RioEvent::CommandFinished {
+                route_id: self.route_id,
+                exit_status,
+                duration: started.elapsed(),
+            },
+            self.window_id,
+        );
+    }
+
+    fn set_current_directory(&mut self, path: Option<std::path::PathBuf>) {
+        trace!("Setting working directory {:?}", path);
+        if self.current_directory == path {
+            return;
+        }
+        self.current_directory = path;
         self.event_proxy.send_event(
             RioEvent::CurrentDirectoryChanged(self.route_id),
             self.window_id,
         );
     }
 
-    fn set_semantic_prompt(
-        &mut self,
-        mark: crate::crosswords::grid::row::SemanticPrompt,
-    ) {
-        let row = self.grid.cursor.pos.row;
-        self.grid[row].semantic_prompt = mark;
-    }
+    fn set_semantic_mark(&mut self, mark: crate::crosswords::semantic::SemanticMark) {
+        use crate::crosswords::grid::row::SemanticPrompt;
+        use crate::crosswords::semantic::SemanticMark;
+        use crate::crosswords::square::SemanticContent;
 
-    fn set_user_var(&mut self, name: String, value: String) {
-        self.user_vars.insert(name, value);
+        if matches!(
+            mark,
+            SemanticMark::FreshLine
+                | SemanticMark::Prompt {
+                    fresh_line: true,
+                    ..
+                }
+        ) && (self.grid.cursor.pos.col != Column(0) || self.grid.cursor.should_wrap)
+        {
+            self.carriage_return();
+            self.linefeed();
+        }
+
+        let row = self.grid.cursor.pos.row;
+        let state = &mut self.grid.semantic;
+        match mark {
+            SemanticMark::FreshLine => {}
+            SemanticMark::Prompt { kind, .. } => {
+                state.content = SemanticContent::Prompt;
+                state.clear_eol = false;
+                state.seen = true;
+                self.grid[row].semantic_prompt = kind;
+            }
+            SemanticMark::Input { until_eol } => {
+                state.content = SemanticContent::Input;
+                state.clear_eol = until_eol;
+            }
+            SemanticMark::Output => {
+                state.content = SemanticContent::Output;
+                state.clear_eol = false;
+                let row_ref = &self.grid[row];
+                if row_ref.semantic_prompt != SemanticPrompt::None
+                    && (self.grid.cursor.pos.col == Column(0)
+                        || row_ref.inner.iter().all(|cell| {
+                            cell.semantic_content() == SemanticContent::Output
+                        }))
+                {
+                    self.grid[row].semantic_prompt = SemanticPrompt::None;
+                }
+                if let Some((prompt, _)) = self.prompt_start_at_or_above(row) {
+                    self.grid[prompt]
+                        .flags
+                        .insert(crate::crosswords::grid::row::RowFlags::COMMAND_START);
+                }
+            }
+            SemanticMark::CommandEnd => {
+                state.content = SemanticContent::Output;
+                state.clear_eol = false;
+            }
+        }
     }
 
     #[inline]
     fn set_cursor_style(&mut self, style: Option<CursorShape>, blinking: bool) {
-        if let Some(cursor_shape) = style {
-            self.cursor_shape = cursor_shape;
-        } else {
-            self.cursor_shape = self.default_cursor_shape;
+        // `CSI 0 SP q` is the default style, blinking included; the
+        // parameter's own parity says nothing there.
+        match style {
+            None => {
+                self.cursor_is_default = true;
+                self.show_cursor_style(
+                    self.default_cursor_shape,
+                    self.default_blinking_cursor,
+                );
+            }
+            Some(shape) => {
+                self.cursor_is_default = false;
+                self.show_cursor_style(shape, blinking);
+            }
         }
-
-        self.blinking_cursor = blinking;
         self.event_proxy
             .send_event(RioEvent::CursorBlinkingChange, self.window_id);
     }
 
     #[inline]
     fn set_cursor_shape(&mut self, shape: CursorShape) {
-        self.cursor_shape = shape;
+        // OSC 50 `CursorShape=`: a program's choice, like DECSCUSR.
+        self.cursor_is_default = false;
+        self.show_cursor_style(shape, self.blinking_cursor);
     }
 
     #[inline]
@@ -3585,7 +4541,11 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // keeps scalar and bulk agreeing regardless of how the parser
         // chunks the stream) and are the common case, so that check
         // goes first.
+        // A kitty image placeholder is a cell of its own: the marks
+        // after it carry the image position, so it never continues a
+        // cluster even where the break rules would let it.
         if c > '\u{FF}'
+            && c != crate::ansi::kitty_virtual::PLACEHOLDER
             && self.mode.contains(Mode::GRAPHEME_CLUSTER)
             && self.try_cluster_append(c, width)
         {
@@ -3639,19 +4599,17 @@ impl<U: EventListener> Handler for Crosswords<U> {
         if self.mode.contains(Mode::INSERT) && self.grid.cursor.pos.col + width < columns
         {
             let line = self.grid.cursor.pos.row;
-            let col = self.grid.cursor.pos.col;
-            let row = &mut self.grid[line][..];
-
-            for col in (col.0..(columns - width)).rev() {
-                row.swap(col + width, col);
-            }
+            let col = self.grid.cursor.pos.col.0;
+            self.grid[line].insert_cells(col, width, Square::default());
         }
 
         // Set the per-row kitty placeholder flag so the renderer can
         // skip the U+10EEEE scan on rows that don't have any.
         if c == crate::ansi::kitty_virtual::PLACEHOLDER {
             let line = self.grid.cursor.pos.row;
-            self.grid[line].kitty_virtual_placeholder = true;
+            self.grid[line].flags.insert(
+                crate::crosswords::grid::row::RowFlags::KITTY_VIRTUAL_PLACEHOLDER,
+            );
         }
 
         // A one-column grid can never hold a wide pair, and the
@@ -3708,16 +4666,16 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // Insert mode falls back: cell-rotation is per-char and the cost of
         // bulk-handling it correctly outweighs the win. Non-ASCII charsets
         // fall back too: decode runs can carry ASCII that needs mapping.
+        // Without auto-wrap a wide codepoint at the last column is
+        // dropped, so the previous cell is not always the previous
+        // codepoint and the run scanner's pair test does not hold;
+        // the scalar path owns that mode. A single-shift charset, a
+        // horizontal margin or a status display would each need a gate
+        // here too; the terminal has none of them today.
         let active = self.grid.cursor.charsets[self.active_charset];
         if self.mode.contains(Mode::INSERT)
+            || !self.mode.contains(Mode::LINE_WRAP)
             || active != crate::crosswords::pos::StandardCharset::Ascii
-            // Grapheme clustering decides cell layout per codepoint
-            // against the previous cell; the bulk writers place whole
-            // width-runs at once and would split clusters. ASCII bulk
-            // paths stay fast: ASCII never continues a cluster, and
-            // the cluster check anchors on the previous cell, so it
-            // self-invalidates across a bulk run.
-            || self.mode.contains(Mode::GRAPHEME_CLUSTER)
         {
             for &cp in codepoints {
                 let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
@@ -3725,6 +4683,20 @@ impl<U: EventListener> Handler for Crosswords<U> {
             }
             return;
         }
+
+        // Mode 2027 decides cell layout per codepoint against the
+        // previous cell. The bulk writers below stay exact under it:
+        // the first codepoint of a run is checked against the real
+        // previous cell by the scalar path, and inside a run the
+        // previous cell is always the previous codepoint written
+        // fresh, so the break test on the pair is the whole test. A
+        // continuation ends the run and takes the scalar path, which
+        // owns the join.
+        let clustering = self.mode.contains(Mode::GRAPHEME_CLUSTER);
+        use crate::grapheme_lut::class_of;
+        use rio_unicode::grapheme::GraphemeClass;
+        const OTHER: u8 = GraphemeClass::Other as u8;
+        const PREPEND: u8 = GraphemeClass::Prepend as u8;
 
         // Registered glyphs keep their system `wcwidth` here (see the
         // note in `input`); the declared width is a render-time hint
@@ -3739,7 +4711,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     None => continue,
                 };
                 let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
-                if width == 0 {
+                if width == 0 || clustering {
                     self.input(c);
                 } else {
                     self.write_codepoint_cell(cp, c, width);
@@ -3751,6 +4723,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.grid.sync_template_style();
         let template = self.cell_template();
         let template_has_extras = template.extras_id().is_some();
+        // A block codepoint that may bind to a registration needs a cell
+        // template of its own, so it leaves the bulk run.
+        let binds = self.binds_glyphs();
 
         let mut i = 0;
         let n = codepoints.len();
@@ -3775,21 +4750,79 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 continue;
             }
 
-            if cp == crate::ansi::kitty_virtual::PLACEHOLDER as u32 {
+            if cp == crate::ansi::kitty_virtual::PLACEHOLDER as u32
+                || (binds && crate::ansi::glyph_protocol::in_registration_block(cp))
+            {
                 let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
                 self.write_codepoint_cell(cp, c, width);
                 i += 1;
                 continue;
             }
 
-            // Maximal run of same-width codepoints, written in bulk.
+            // The first codepoint of a run may continue the cluster in
+            // the cell before the cursor, which can hold marks and a
+            // break state the run scanner cannot see. Codepoints up to
+            // U+00FF never continue a cluster, as in `input`.
+            if clustering && cp > 0xFF {
+                let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                if self.try_cluster_append(c, width as usize) {
+                    i += 1;
+                    continue;
+                }
+            }
+
+            // Maximal run of same-width codepoints that each start a
+            // new cluster, written in bulk. Inside the run the previous
+            // cell is always the previous codepoint written fresh, so
+            // the pair test is the whole break decision. Printable
+            // Latin-1 is width one and never continues a cluster, so a
+            // narrow run skips over it eight codepoints at a time with
+            // no lookups; letters above U+00FF are class Other, which
+            // continues nothing but a Prepend, so they cost one class
+            // lookup and no transition. Codepoints up to U+00FF need no
+            // class of their own until something above follows them.
             let mut j = i + 1;
+            let mut prev_class: Option<u8> = None;
             while j < n {
+                if width == 1 && is_latin_printable(codepoints[j]) {
+                    j += 1;
+                    while j + LATIN_LANES <= n
+                        && codepoints[j..j + LATIN_LANES]
+                            .iter()
+                            .fold(true, |all, &cp| all & is_latin_printable(cp))
+                    {
+                        j += LATIN_LANES;
+                    }
+                    while j < n && is_latin_printable(codepoints[j]) {
+                        j += 1;
+                    }
+                    prev_class = None;
+                    if j == n {
+                        break;
+                    }
+                }
                 let next = codepoints[j];
                 if next == crate::ansi::kitty_virtual::PLACEHOLDER as u32
+                    || (binds && crate::ansi::glyph_protocol::in_registration_block(next))
                     || crate::codepoint_width::width_in(table, next) != Some(width)
                 {
                     break;
+                }
+                if clustering && next > 0xFF {
+                    let next_class = class_of(char::from_u32(next).unwrap_or('\u{FFFD}'));
+                    let prev = prev_class.unwrap_or_else(|| {
+                        class_of(char::from_u32(codepoints[j - 1]).unwrap_or('\u{FFFD}'))
+                    });
+                    if next_class == OTHER {
+                        if prev == PREPEND {
+                            break;
+                        }
+                    } else if continues_fresh_cell(prev, next_class) {
+                        break;
+                    }
+                    prev_class = Some(next_class);
+                } else {
+                    prev_class = None;
                 }
                 j += 1;
             }
@@ -3939,15 +4972,13 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 // color, 52: clipboard access via OSC 52 (probed by
                 // tcell and others before enabling clipboard writes).
                 let text = String::from("\x1b[?62;4;6;22;52c");
-                self.event_proxy
-                    .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+                self.reply(text);
             }
             Some('>') => {
                 trace!("Reporting secondary device attributes");
                 let version = version_number(env!("CARGO_PKG_VERSION"));
                 let text = format!("\x1b[>0;{version};1c");
-                self.event_proxy
-                    .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+                self.reply(text);
             }
             _ => debug!("Unsupported device attributes intermediate"),
         }
@@ -3958,8 +4989,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         trace!("Reporting terminal version (XTVERSION)");
         let version = env!("CARGO_PKG_VERSION");
         let text = format!("\x1bP>|Rio {version}\x1b\\");
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+        self.reply(text);
     }
 
     #[inline]
@@ -3971,8 +5001,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
     fn report_keyboard_mode(&mut self) {
         let current_mode = self.keyboard_mode_stack[self.keyboard_mode_idx];
         let text = format!("\x1b[?{current_mode}u");
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+        self.reply(text);
     }
 
     #[inline]
@@ -4027,14 +5056,12 @@ impl<U: EventListener> Handler for Crosswords<U> {
         match arg {
             5 => {
                 let text = String::from("\x1b[0n");
-                self.event_proxy
-                    .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+                self.reply(text);
             }
             6 => {
                 let pos = self.grid.cursor.pos;
                 let text = format!("\x1b[{};{}R", pos.row + 1, pos.col + 1);
-                self.event_proxy
-                    .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+                self.reply(text);
             }
             _ => debug!("unknown device status query: {}", arg),
         };
@@ -4081,10 +5108,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 let end = std::cmp::min(cursor.col + 1, Column(self.grid.columns()));
                 self.split_wide_seam(cursor.row, 0, blank);
                 self.split_wide_seam(cursor.row, end.0, blank);
-                self.grid[cursor.row].has_styles |= blank.carries_style();
-                for cell in &mut self.grid[cursor.row][..end] {
-                    *cell = blank;
-                }
+                let row = &mut self.grid[cursor.row];
+                row.has_styles |= blank.carries_style();
+                row.fill_cells(0, end.0, blank);
 
                 let range = Line(0)..=cursor.row;
                 self.selection =
@@ -4097,10 +5123,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
             ClearMode::Below => {
                 let cursor = self.grid.cursor.pos;
                 self.split_wide_seam(cursor.row, cursor.col.0, blank);
-                self.grid[cursor.row].has_styles |= blank.carries_style();
-                for cell in &mut self.grid[cursor.row][cursor.col..] {
-                    *cell = blank;
-                }
+                let columns = self.grid.columns();
+                let row = &mut self.grid[cursor.row];
+                row.has_styles |= blank.carries_style();
+                row.fill_cells(cursor.col.0, columns, blank);
 
                 if (cursor.row.0 as usize) < screen_lines - 1 {
                     self.grid.reset_region((cursor.row + 1)..);
@@ -4210,6 +5236,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             self.grid.cursor.pos.row += 1;
             self.damage_cursor();
         }
+        self.semantic_line_feed();
     }
 
     #[inline]
@@ -4314,6 +5341,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
         let terminator = terminator.to_owned();
 
+        self.ui_query_sent();
+
         self.event_proxy.send_event(
             RioEvent::ClipboardLoad(
                 self.route_id,
@@ -4342,6 +5371,10 @@ impl<U: EventListener> Handler for Crosswords<U> {
             let cell = self.grid.cursor_square();
             if cell.c() == '\0' {
                 cell.set_c(c);
+                // The cell changed even if the cursor stays put, as it
+                // does on the last column.
+                let row = self.grid.cursor.pos.row.0 as usize;
+                self.damage.damage_line(row);
             }
 
             loop {
@@ -4395,6 +5428,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn save_cursor_position(&mut self) {
         self.grid.saved_cursor = self.grid.cursor.clone();
+        self.grid.saved_origin = self.mode.contains(Mode::ORIGIN);
     }
 
     #[inline]
@@ -4403,6 +5437,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
         self.damage_cursor();
         self.grid.cursor = self.grid.saved_cursor.clone();
+        // DECRC restores origin mode with the cursor (off when nothing
+        // was saved), so a restored position is read as it was saved.
+        self.mode.set(Mode::ORIGIN, self.grid.saved_origin);
         self.damage_cursor();
     }
 
@@ -4426,9 +5463,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.split_wide_seam(point.row, right.0, blank);
         let row = &mut self.grid[point.row];
         row.has_styles |= blank.carries_style();
-        for cell in &mut row[left..right] {
-            *cell = blank;
-        }
+        row.fill_cells(left.0, right.0, blank);
         let range = self.grid.cursor.pos.row..=self.grid.cursor.pos.row;
         self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
         self.clip_atlas_placements(point.row.0, point.row.0 + 1, left.0, right.0);
@@ -4465,6 +5500,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn text_area_size_pixels(&mut self) {
         debug!("text_area_size_pixels");
+        self.ui_query_sent();
         self.event_proxy.send_event(
             RioEvent::TextAreaSizeRequest(
                 self.route_id,
@@ -4486,8 +5522,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             self.graphics.cell_height, self.graphics.cell_width
         );
         debug!("cells_size_pixels {:?}", text);
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+        self.reply(text);
     }
 
     #[inline]
@@ -4498,8 +5533,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             self.grid.columns()
         );
         debug!("text_area_size_chars {:?}", text);
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, text), self.window_id);
+        self.reply(text);
     }
 
     #[inline]
@@ -4558,6 +5592,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
             2 => {
                 match pa {
                     1 => {
+                        self.ui_query_sent();
                         self.event_proxy.send_event(
                             RioEvent::TextAreaSizeRequest(
                                 self.route_id,
@@ -4599,15 +5634,17 @@ impl<U: EventListener> Handler for Crosswords<U> {
             }
         };
 
-        self.event_proxy.send_event(
-            RioEvent::PtyWrite(self.route_id, generate_response(pi, ps, pv)),
-            self.window_id,
-        );
+        self.reply(generate_response(pi, ps, pv));
     }
 
     #[inline]
     fn sixel_graphic_start(&mut self, params: &Params) {
-        let palette = self.graphics.sixel_shared_palette.take();
+        // A copy: the shared one changes only once the image is whole.
+        let palette = if self.mode.contains(Mode::SIXEL_PRIV_PALETTE) {
+            None
+        } else {
+            self.graphics.sixel_shared_palette.clone()
+        };
         self.graphics.sixel_parser = Some(Box::new(sixel::Parser::new(params, palette)));
     }
 
@@ -5282,20 +6319,17 @@ impl<U: EventListener> Handler for Crosswords<U> {
     #[inline]
     fn kitty_graphics_response(&mut self, response: String) {
         // Send response back to the terminal
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, response), self.window_id);
+        self.reply(response);
     }
 
     #[inline]
     fn xtgettcap_response(&mut self, response: String) {
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, response), self.window_id);
+        self.reply(response);
     }
 
     #[inline]
     fn glyph_protocol_response(&mut self, response: String) {
-        self.event_proxy
-            .send_event(RioEvent::PtyWrite(self.route_id, response), self.window_id);
+        self.reply(response);
     }
 
     #[cfg(feature = "graphics")]
@@ -5305,17 +6339,20 @@ impl<U: EventListener> Handler for Crosswords<U> {
         cp: u32,
         payload: crate::ansi::glyph_protocol::GlyphPayload,
         width: u8,
+        layout: rio_graphics::glyph_layout::GlyphLayout,
     ) -> Result<(), crate::ansi::glyph_protocol::RegisterError> {
-        use crate::ansi::glyph_protocol::{is_pua, GlyphPayload, RegisterError};
+        use crate::ansi::glyph_protocol::{
+            in_registration_block, GlyphPayload, RegisterError,
+        };
         use rio_graphics::glyph::glyf_decode;
         use rio_graphics::glyph::glyph_registry::{
-            GlyphRegistry, RegisterRejection, StoredPayload,
+            GlyphRegistry, RegisterRejection, StoredPayload, MAX_RETIRED,
         };
 
-        // PUA check first — callers that bypass the wire parser (direct
+        // Block check first: callers that bypass the wire parser (direct
         // API, tests) still get the rejection without accidentally
         // allocating the registry on a doomed request.
-        if !is_pua(cp) {
+        if !in_registration_block(cp) {
             return Err(RegisterError::OutOfNamespace);
         }
 
@@ -5384,6 +6421,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     upm,
                 )
             }
+            // Parsed and bounded by the wire parser. The viewBox is the
+            // glyph's extent, so `upm` only has to be non-zero.
+            GlyphPayload::Vector { glyph } => (StoredPayload::Vector { glyph }, 1000),
         };
 
         // Lazily allocate the registry — idle terminals that never see
@@ -5391,13 +6431,37 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // frame. The first allocation fires `GlyphProtocolInstalled`
         // so the frontend can wire the registry into the font library
         // exactly once per session.
+        // §9: replaced registrations text still shows are bounded. Past
+        // the bound, a registration that adds a glyph (anything but the
+        // current one again) first finds out which are really still
+        // shown, and if all of them are, is refused until text using
+        // them is gone. Any new glyph counts, not only one that replaces
+        // a shown one: it can be printed and then cleared, and `c` can't
+        // be refused. The sweep costs one walk of the cells with extras,
+        // like other requests that touch the scrollback (ED 3J), so it
+        // isn't rate limited: a client that keeps asking after
+        // `no_space` pays for it in time, and gets the space as soon as
+        // it frees it.
+        if self.glyph_registry.as_ref().is_some_and(|r| {
+            r.retired_len() >= MAX_RETIRED
+                && !r.is_current(cp, &stored, upm, width, &layout)
+        }) {
+            self.reclaim_glyphs();
+            if self
+                .glyph_registry
+                .as_ref()
+                .is_some_and(|r| r.retired_len() >= MAX_RETIRED)
+            {
+                return Err(RegisterError::NoSpace);
+            }
+        }
         let was_uninitialised = self.glyph_registry.is_none();
         let registry = self.glyph_registry.get_or_insert_with(GlyphRegistry::new);
 
-        let result = match registry.register_with_width(cp, stored, upm, width) {
-            Ok(_evicted) => Ok(()),
+        let result = match registry.register(cp, stored, upm, width, layout) {
+            Ok(()) => Ok(()),
             Err(RegisterRejection::OutOfNamespace) => {
-                // Unreachable given the is_pua check above, but the
+                // Unreachable given the block check above, but the
                 // registry double-checks so the defence exists.
                 Err(RegisterError::OutOfNamespace)
             }
@@ -5412,15 +6476,16 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 },
                 self.window_id,
             );
-        }
-
-        // §7.3: re-registering a codepoint must repaint cells already
-        // showing it — partial damage can't know which rows hold the
-        // codepoint, so a register is a full-screen invalidation.
-        if result.is_ok() {
+            // The renderer only has the registry once the frontend handles
+            // that event, and text printed in between draws as nothing
+            // until its row repaints. Repaint once, here, so it can't
+            // stay that way; later registrations change nothing on
+            // screen and don't.
             self.mark_fully_damaged();
         }
 
+        // No repaint: text already printed keeps the registration it was
+        // printed with (§6.3), so registering changes nothing on screen.
         result
     }
 
@@ -5435,17 +6500,44 @@ impl<U: EventListener> Handler for Crosswords<U> {
             None => registry.clear_all(),
             Some(cp) => registry.clear_one(cp),
         }
-        // §7.3: cleared codepoints fall back to font rendering on the
-        // next frame — repaint everything that might show them.
-        self.mark_fully_damaged();
+        // No repaint: text already printed keeps the registration it was
+        // printed with (§6.3); clearing only affects text printed after.
+    }
+
+    fn glyph_formats(&self) -> &'static [crate::ansi::glyph_protocol::GlyphFormat] {
+        self.glyph_formats
+    }
+
+    fn glyph_grapheme_query_enabled(&self) -> bool {
+        self.glyph_grapheme_query
+    }
+
+    fn glyph_query_grapheme(&mut self, cps: Vec<char>) {
+        // The cell layout is the terminal's half of the answer: the
+        // frontend can't see the mode, and a cluster split across
+        // cells is never drawn as one unit however the font shapes it.
+        let one_cell =
+            grapheme_fits_one_cell(&cps, self.mode.contains(Mode::GRAPHEME_CLUSTER));
+        // The font half only the frontend has, so it is answered like
+        // `glyph_query` and fences the replies behind it.
+        self.ui_query_sent();
+        self.event_proxy.send_event(
+            RioEvent::GlyphProtocolGraphemeQuery {
+                route_id: self.route_id,
+                cps,
+                one_cell,
+            },
+            self.window_id,
+        );
     }
 
     fn glyph_query(&mut self, cp: u32) {
         // Defer to the frontend: only it has access to both the per-
         // route registry and the FontLibrary, so only it can compute
         // the System / Glossary / Both bits accurately. The frontend
-        // formats the reply and writes it back to this pane's PTY
-        // asynchronously.
+        // formats the reply and answers it like the other queries only
+        // it can answer, so the replies behind it keep their place.
+        self.ui_query_sent();
         self.event_proxy.send_event(
             RioEvent::GlyphProtocolQuery {
                 route_id: self.route_id,
@@ -5850,6 +6942,793 @@ mod tests {
         Crosswords::new(size, CursorShape::Block, VoidListener {}, window_id, 0, 10)
     }
 
+    /// A snapshot as a frontend takes it.
+    fn snap<T: EventListener>(
+        cw: &mut Crosswords<T>,
+        damage: &crate::event::TerminalDamage,
+        rows: &mut Vec<Row<Square>>,
+        row_styles: &mut Vec<Vec<crate::crosswords::style::Style>>,
+        extras: &mut rustc_hash::FxHashMap<u16, crate::crosswords::square::Extras>,
+    ) {
+        cw.snapshot_visible(damage, rows, row_styles, extras);
+    }
+
+    /// A 20x4 terminal on `route_id` that records the events it sends.
+    #[allow(clippy::type_complexity)]
+    fn make_crosswords_with_events(
+        route_id: usize,
+    ) -> (
+        Crosswords<TestListener>,
+        std::rc::Rc<std::cell::RefCell<Vec<RioEvent>>>,
+    ) {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let cw = Crosswords::new(
+            CrosswordsSize::new(20, 4),
+            CursorShape::Block,
+            TestListener {
+                events: events.clone(),
+            },
+            crate::event::WindowId::from(0),
+            route_id,
+            10,
+        );
+        (cw, events)
+    }
+
+    /// The `(route_id, exit_status)` of every finished command reported.
+    fn finished_commands(
+        events: &std::cell::RefCell<Vec<RioEvent>>,
+    ) -> Vec<(usize, Option<i32>)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                RioEvent::CommandFinished {
+                    route_id,
+                    exit_status,
+                    ..
+                } => Some((*route_id, *exit_status)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Default)]
+    struct ReplyRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl EventListener for ReplyRecorder {
+        fn send_event(&self, event: RioEvent, _: crate::event::WindowId) {
+            if let RioEvent::PtyWrite(_, text) = event {
+                self.0.lock().unwrap().push(text);
+            }
+        }
+    }
+
+    #[test]
+    fn focus_is_reported_only_while_the_program_asks() {
+        let (mut cw, events) = make_crosswords_with_events(7);
+        // Enable replies, as (route, focused) the host answers with.
+        let replies = |events: &std::rc::Rc<std::cell::RefCell<Vec<RioEvent>>>| {
+            events
+                .borrow()
+                .iter()
+                .filter_map(|e| match e {
+                    RioEvent::FocusReport(route, focused) => Some((*route, *focused)),
+                    RioEvent::PtyWrite(..) => panic!("focus never rides PtyWrite"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut parser = crate::performer::handler::Processor::default();
+
+        // Without the mode, focus is tracked but nothing is owed.
+        assert_eq!(cw.set_focus(true), None);
+        assert_eq!(cw.set_focus(false), None);
+        assert!(replies(&events).is_empty(), "{:?}", events.borrow());
+
+        // Enabling the mode asks the host to reply with the current state
+        // (unfocused); then a repeat of the enable is not news, a repeat
+        // of the state says nothing, and a change hands the host the
+        // report to write.
+        parser.advance(&mut cw, b"\x1b[?1004h\x1b[?1004h");
+        assert_eq!(replies(&events), vec![(7, false)]);
+        assert_eq!(cw.focus_report(), "\x1b[O");
+        assert_eq!(cw.set_focus(false), None);
+        assert_eq!(cw.set_focus(true), Some("\x1b[I"));
+        assert_eq!(cw.focus_report(), "\x1b[I");
+
+        // Enabling again after a disable, while focused, says so.
+        parser.advance(&mut cw, b"\x1b[?1004l\x1b[?1004h");
+        assert_eq!(replies(&events), vec![(7, false), (7, true)]);
+
+        parser.advance(&mut cw, b"\x1b[?1004l");
+        assert_eq!(cw.set_focus(false), None);
+    }
+
+    #[test]
+    fn osc_7501_is_silent_until_the_embedder_opts_in() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(4, 4),
+            CursorShape::Block,
+            TestListener {
+                events: events.clone(),
+            },
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+
+        // No reply to the query, no report, and no lifecycle events.
+        parser.advance(&mut cw, b"\x1b]7501;?\x07");
+        parser.advance(&mut cw, b"\x1b]7501;state=working\x07");
+        parser.advance(&mut cw, b"\x1b]133;A\x07\x1bc");
+
+        assert!(
+            !events.borrow().iter().any(|e| matches!(
+                e,
+                RioEvent::ProgramStatus(_) | RioEvent::PtyWrite(..)
+            )),
+            "{:?}",
+            events.borrow()
+        );
+    }
+
+    /// OSC 133 `C` then `D` reports one finished command with its
+    /// status and how long it ran; a `D` with no `C` before it reports
+    /// nothing, and a full reset in between does not lose the command.
+    #[test]
+    fn osc_133_command_finished_events() {
+        let (mut cw, events) = make_crosswords_with_events(7);
+        let mut parser = crate::performer::handler::Processor::default();
+
+        parser.advance(&mut cw, b"\x1b]133;D;0\x07");
+        assert!(
+            finished_commands(&events).is_empty(),
+            "D without C reports nothing"
+        );
+
+        parser.advance(&mut cw, b"\x1b]133;C\x07out\r\n\x1b]133;D;3\x07");
+        assert_eq!(finished_commands(&events), vec![(7, Some(3))]);
+
+        // Repeating `D` does not report the same command twice.
+        parser.advance(&mut cw, b"\x1b]133;D;3\x07");
+        assert_eq!(finished_commands(&events).len(), 1);
+
+        // No status, and an option in its place, are both "none".
+        parser.advance(&mut cw, b"\x1b]133;C\x07\x1b]133;D\x07");
+        parser.advance(&mut cw, b"\x1b]133;C\x07\x1b]133;D;aid=1\x07");
+        assert_eq!(
+            finished_commands(&events),
+            vec![(7, Some(3)), (7, None), (7, None)]
+        );
+
+        // A program that ends with a full reset is still reported.
+        parser.advance(&mut cw, b"\x1b]133;C\x07\x1bc\x1b]133;D;0\x07");
+        assert_eq!(finished_commands(&events).len(), 4);
+        assert_eq!(finished_commands(&events)[3], (7, Some(0)));
+    }
+
+    /// A command still open at the next prompt: `N` terminates it and
+    /// reports it with no status, and a later lone `D` is not taken
+    /// for it. `A` leaves it open, so a prompt drawn by a program the
+    /// command runs does not lose the command's own `D`.
+    #[test]
+    fn osc_133_new_prompt_closes_an_unfinished_command() {
+        let (mut cw, events) = make_crosswords_with_events(0);
+        let mut parser = crate::performer::handler::Processor::default();
+
+        parser.advance(&mut cw, b"\x1b]133;C\x07\x1b]133;N\x07$ ");
+        assert_eq!(finished_commands(&events), vec![(0, None)]);
+        parser.advance(&mut cw, b"\x1b]133;D;1\x07");
+        assert_eq!(finished_commands(&events).len(), 1);
+
+        parser.advance(&mut cw, b"\x1b]133;C\x07\x1b]133;A\x07$ \x1b]133;D;130\x07");
+        assert_eq!(finished_commands(&events)[1], (0, Some(130)));
+        assert_eq!(finished_commands(&events).len(), 2);
+
+        // `N` with nothing open is just a prompt.
+        parser.advance(&mut cw, b"\x1b]133;N\x07$ ");
+        assert_eq!(finished_commands(&events).len(), 2);
+    }
+
+    #[test]
+    fn grapheme_one_cell_follows_mode_2027() {
+        let family = [
+            '\u{1F468}',
+            '\u{200D}',
+            '\u{1F469}',
+            '\u{200D}',
+            '\u{1F467}',
+        ];
+        let brazil = ['\u{1F1E7}', '\u{1F1F7}'];
+        let thumbs_tone = ['\u{1F44D}', '\u{1F3FD}'];
+        let e_acute = ['e', '\u{301}'];
+
+        // Mode 2027 on: no-break sequences stay in one cell.
+        assert!(grapheme_fits_one_cell(&family, true));
+        assert!(grapheme_fits_one_cell(&brazil, true));
+        assert!(grapheme_fits_one_cell(&thumbs_tone, true));
+        assert!(grapheme_fits_one_cell(&e_acute, true));
+        assert!(grapheme_fits_one_cell(&['\u{231A}', '\u{FE0E}'], true));
+        // Two flags are two clusters; so are two letters.
+        assert!(!grapheme_fits_one_cell(
+            &['\u{1F1E7}', '\u{1F1F7}', '\u{1F1E7}', '\u{1F1F7}'],
+            true
+        ));
+        assert!(!grapheme_fits_one_cell(&['a', 'b'], true));
+        assert!(!grapheme_fits_one_cell(&['e', '\u{301}', 'x'], true));
+        // A mark with no base, and nothing at all, have no cell.
+        assert!(!grapheme_fits_one_cell(&['\u{301}'], true));
+        assert!(!grapheme_fits_one_cell(&[], true));
+        // An invalid selector is ignored, not a split.
+        assert!(grapheme_fits_one_cell(&['a', '\u{FE0F}', '\u{301}'], true));
+        // What `input` drops neither joins nor splits: a zero-width
+        // codepoint after a break, and a control.
+        assert!(grapheme_fits_one_cell(&['a', '\u{200B}'], true));
+        assert!(grapheme_fits_one_cell(&['a', '\u{7}'], true));
+        assert!(grapheme_fits_one_cell(&['a', '\u{7}'], false));
+
+        // Legacy: only zero-width codepoints attach.
+        assert!(!grapheme_fits_one_cell(&family, false));
+        assert!(!grapheme_fits_one_cell(&brazil, false));
+        assert!(grapheme_fits_one_cell(&e_acute, false));
+        assert!(grapheme_fits_one_cell(&['\u{1F44D}', '\u{FE0F}'], false));
+    }
+
+    /// `grapheme_fits_one_cell` must agree with what `input` really
+    /// does: print each sequence at the start of a fresh line and
+    /// check whether the cursor moved past the first cell only.
+    #[test]
+    fn grapheme_one_cell_matches_input() {
+        use crate::performer::handler::Handler;
+        let cases: &[&[char]] = &[
+            &[
+                '\u{1F468}',
+                '\u{200D}',
+                '\u{1F469}',
+                '\u{200D}',
+                '\u{1F467}',
+            ],
+            &['\u{1F1E7}', '\u{1F1F7}'],
+            &['\u{1F1E7}', '\u{1F1F7}', '\u{1F1E6}', '\u{1F1F7}'],
+            &['\u{1F44D}', '\u{1F3FD}'],
+            &['\u{1F44D}', '\u{FE0F}'],
+            &['\u{231A}', '\u{FE0E}'],
+            &['e', '\u{301}'],
+            &['e', '\u{301}', 'x'],
+            &['a', 'b'],
+            &['a', '\u{FE0F}', '\u{301}'],
+            &['a', '\u{200B}'],
+            &['a', '\u{200D}', 'b'],
+            &['\u{915}', '\u{94D}', '\u{937}'],
+            &['\u{1100}', '\u{1161}', '\u{11A8}'],
+        ];
+        for clustering in [true, false] {
+            for &cps in cases {
+                let (mut cw, _) = make_crosswords_with_events(0);
+                cw.set_grapheme_clustering(clustering);
+                for &c in cps {
+                    cw.input(c);
+                }
+                let first = cw.grid[Line(0)][Column(0)];
+                let cell_cols = if first.wide() == Wide::Wide { 2 } else { 1 };
+                let printed_one_cell = cw.grid.cursor.pos.col.0 == cell_cols;
+                assert_eq!(
+                    grapheme_fits_one_cell(cps, clustering),
+                    printed_one_cell,
+                    "{cps:?} clustering={clustering}"
+                );
+            }
+        }
+    }
+
+    /// The `q`/`s` replies a session wrote back to its PTY.
+    fn pty_writes(events: &std::cell::RefCell<Vec<RioEvent>>) -> Vec<String> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                RioEvent::PtyWrite(_, s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_25a1_followed_by_a_semicolon_is_glyph_protocol() {
+        // As DEC structures control strings these are all `APC 2`;
+        // only a command string starting `5a1;` is ours (§3.1), so the
+        // others get no Glyph Protocol reply.
+        let (mut cw, events) = make_crosswords_with_events(3);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1s\x1b\\");
+        parser.advance(&mut cw, b"\x1b_25a1\x1b\\");
+        parser.advance(&mut cw, b"\x1b_25a10;s\x1b\\");
+        assert!(pty_writes(&events).is_empty());
+        parser.advance(&mut cw, b"\x1b_25a1;s\x1b\\");
+        assert_eq!(pty_writes(&events).len(), 1);
+    }
+
+    #[test]
+    fn glyph_protocol_offers_only_the_formats_the_host_draws() {
+        use crate::ansi::glyph_protocol::GlyphFormat;
+        let (mut cw, events) = make_crosswords_with_events(3);
+        cw.set_glyph_formats(&[GlyphFormat::Vg]);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;s\x1b\\");
+        // No `fmt` is `glyf`, which this host doesn't draw.
+        parser.advance(&mut cw, b"\x1b_25a1;r;cp=100000;AAAA\x1b\\");
+        assert_eq!(
+            pty_writes(&events),
+            vec![
+                "\x1b_25a1;s;fmt=vg\x1b\\".to_string(),
+                "\x1b_25a1;r;cp=100000;status=1;reason=unsupported_format\x1b\\"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn glyph_protocol_is_off_for_a_host_that_draws_no_format() {
+        // Nothing answers, so a client's `s` + DA1 probe finds no
+        // support (§3.4), and nothing is registered or asked.
+        let (mut cw, events) = make_crosswords_with_events(3);
+        cw.set_glyph_formats(&[]);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;s\x1b\\");
+        parser.advance(&mut cw, b"\x1b_25a1;q;cp=100000\x1b\\");
+        parser.advance(
+            &mut cw,
+            b"\x1b_25a1;r;cp=100000;fmt=vg;vb=0 0 1 1;fill=nonzero,fg:M0 0h1v1z\x1b\\",
+        );
+        parser.advance(&mut cw, b"\x1b_25a1;c\x1b\\");
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        #[cfg(feature = "graphics")]
+        assert!(cw.glyph_registry.is_none());
+    }
+
+    #[test]
+    fn grapheme_query_is_unsupported_until_the_host_opts_in() {
+        let (mut cw, events) = make_crosswords_with_events(3);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;s\x1b\\");
+        parser.advance(&mut cw, b"\x1b_25a1;q;grapheme=1f468,200d,1f469\x1b\\");
+        assert_eq!(
+            pty_writes(&events),
+            vec![
+                "\x1b_25a1;s;fmt=glyf,colrv0,colrv1,vg\x1b\\".to_string(),
+                "\x1b_25a1;q;grapheme=1f468,200d,1f469;reason=unsupported\x1b\\"
+                    .to_string(),
+            ]
+        );
+        assert!(!events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, RioEvent::GlyphProtocolGraphemeQuery { .. })));
+    }
+
+    #[test]
+    fn grapheme_query_reaches_the_host_with_the_cell_layout() {
+        let (mut cw, events) = make_crosswords_with_events(3);
+        cw.set_glyph_grapheme_query(true);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;s\x1b\\");
+        assert_eq!(
+            pty_writes(&events),
+            vec!["\x1b_25a1;s;fmt=glyf,colrv0,colrv1,vg;cap=grapheme\x1b\\".to_string()]
+        );
+
+        let family = b"\x1b_25a1;q;grapheme=1f468,200d,1f469\x1b\\";
+        parser.advance(&mut cw, family);
+        // Mode 2027 off: the ZWJ sequence would split across cells.
+        parser.advance(&mut cw, b"\x1b[?2027l");
+        parser.advance(&mut cw, family);
+
+        let queries: Vec<(usize, Vec<char>, bool)> = events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                RioEvent::GlyphProtocolGraphemeQuery {
+                    route_id,
+                    cps,
+                    one_cell,
+                } => Some((*route_id, cps.clone(), *one_cell)),
+                _ => None,
+            })
+            .collect();
+        let cps = vec!['\u{1F468}', '\u{200D}', '\u{1F469}'];
+        assert_eq!(queries, vec![(3, cps.clone(), true), (3, cps, false)]);
+    }
+
+    #[test]
+    fn malformed_query_gets_a_reply() {
+        let (mut cw, events) = make_crosswords_with_events(0);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;q\x1b\\");
+        parser.advance(&mut cw, b"\x1b_25a1;q;cp=zz\x1b\\");
+        assert_eq!(
+            pty_writes(&events),
+            vec!["\x1b_25a1;q;reason=malformed_query\x1b\\".to_string(); 2]
+        );
+    }
+
+    #[test]
+    fn osc_7501_program_status_events() {
+        use crate::event::{BlockedKind, ProgramState, ProgramStatusEvent};
+
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(4, 4),
+            CursorShape::Block,
+            TestListener {
+                events: events.clone(),
+            },
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.set_program_status_enabled(true);
+        let mut parser = crate::performer::handler::Processor::default();
+
+        // Query (BEL-terminated), a report (ST-terminated), a rejected
+        // report, a new prompt, and a full reset.
+        // Before any report, prompts and resets are silent.
+        parser.advance(&mut cw, b"\x1b]133;A\x07\x1bc");
+        parser.advance(&mut cw, b"\x1b]7501;?\x07");
+        parser.advance(
+            &mut cw,
+            b"\x1b]7501;state=blocked:kind=question:app=claude-code\x1b\\",
+        );
+        // Repeats are delivered: only the embedder knows its records.
+        parser.advance(
+            &mut cw,
+            b"\x1b]7501;state=blocked:kind=question:app=claude-code\x07",
+        );
+        parser.advance(&mut cw, b"\x1b]7501;state=bogus\x07");
+        // `Ax` is not a prompt mark; `A;aid=1` and `N` are.
+        parser.advance(&mut cw, b"\x1b]133;Ax\x07");
+        parser.advance(&mut cw, b"\x1b]133;A;aid=1\x07");
+        parser.advance(&mut cw, b"\x1b]133;N\x07");
+        parser.advance(&mut cw, b"\x1bc");
+        // The reset clears the flag: the next prompt is silent again.
+        parser.advance(&mut cw, b"\x1b]133;A\x07");
+
+        let seen: Vec<RioEvent> = events
+            .borrow_mut()
+            .drain(..)
+            .filter(|e| matches!(e, RioEvent::ProgramStatus(_) | RioEvent::PtyWrite(..)))
+            .collect();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert!(matches!(
+            &seen[0],
+            RioEvent::PtyWrite(_, t) if *t == format!(
+                "\x1b]7501;{}\x07",
+                crate::event::PROGRAM_STATUS_QUERY_REPLY
+            )
+        ));
+        match &seen[1] {
+            RioEvent::ProgramStatus(ProgramStatusEvent::Report(r)) => {
+                assert_eq!(r.state, ProgramState::Blocked);
+                assert_eq!(r.kind, Some(BlockedKind::Question));
+                assert_eq!(r.app.as_deref(), Some("claude-code"));
+            }
+            other => panic!("expected a report, got {other:?}"),
+        }
+        let report = |e: &RioEvent| match e {
+            RioEvent::ProgramStatus(ProgramStatusEvent::Report(r)) => Some(r.clone()),
+            _ => None,
+        };
+        assert_eq!(report(&seen[2]), report(&seen[1]), "the repeat arrives");
+        assert!(matches!(
+            seen[3],
+            RioEvent::ProgramStatus(ProgramStatusEvent::PromptStart)
+        ));
+        assert!(matches!(
+            seen[4],
+            RioEvent::ProgramStatus(ProgramStatusEvent::PromptStart)
+        ));
+        assert!(matches!(
+            seen[5],
+            RioEvent::ProgramStatus(ProgramStatusEvent::Reset)
+        ));
+    }
+
+    #[test]
+    fn decrqm_reports_sync_update_state() {
+        let replies = ReplyRecorder::default();
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(4, 4),
+            CursorShape::Block,
+            replies.clone(),
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+
+        parser.advance(&mut cw, b"\x1b[?2026$p");
+        parser.advance(&mut cw, b"\x1b[?2026h\x1b[?2026$p");
+        parser.advance(&mut cw, b"\x1b[?2026l\x1b[?2026$p");
+
+        assert_eq!(
+            *replies.0.lock().unwrap(),
+            vec!["\x1b[?2026;2$y", "\x1b[?2026;1$y", "\x1b[?2026;2$y"]
+        );
+    }
+
+    #[test]
+    fn sync_update_deadline_is_armed_by_every_bsu() {
+        let mut cw = make_crosswords();
+        assert!(cw.sync_update_deadline().is_none());
+
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        let deadline = cw.sync_update_deadline().expect("armed by BSU");
+        assert!(deadline > crate::time::Instant::now() + SYNC_UPDATE_TIMEOUT / 2);
+
+        let past = crate::time::Instant::now()
+            .checked_sub(SYNC_UPDATE_TIMEOUT * 2)
+            .unwrap();
+        cw.sync_update_started = Some(past);
+        assert!(cw.sync_update_deadline().unwrap() <= crate::time::Instant::now());
+
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        assert!(
+            cw.sync_update_deadline().unwrap() > crate::time::Instant::now(),
+            "a BSU inside an active update re-arms the deadline"
+        );
+
+        cw.end_sync_update();
+        assert!(cw.sync_update_deadline().is_none());
+        assert!(!cw.synchronized_output());
+    }
+
+    #[test]
+    fn sync_update_mode_tracks_bsu_esu_and_ends_on_resize_and_reset() {
+        let mut cw = make_crosswords();
+        assert!(!cw.synchronized_output());
+
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        assert!(cw.synchronized_output());
+        assert!(cw.sync_update_started.is_some());
+        cw.unset_private_mode(NamedPrivateMode::SyncUpdate.into());
+        assert!(!cw.synchronized_output());
+        assert!(cw.sync_update_started.is_none());
+
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        cw.resize(CrosswordsSize::new(4, 4));
+        assert!(
+            cw.synchronized_output(),
+            "a resize that changes nothing does not end the update"
+        );
+        cw.resize(CrosswordsSize::new_with_dimensions(4, 4, 32, 64, 8, 16));
+        assert!(
+            !cw.synchronized_output(),
+            "a cell size change ends the update"
+        );
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        cw.resize(CrosswordsSize::new(6, 4));
+        assert!(!cw.synchronized_output(), "resize ends the update");
+        assert!(cw.sync_update_started.is_none());
+
+        cw.set_private_mode(NamedPrivateMode::SyncUpdate.into());
+        cw.reset_state();
+        assert!(!cw.synchronized_output(), "RIS ends the update");
+        assert!(cw.sync_update_started.is_none());
+    }
+
+    /// A 5x5 terminal fed `input`; returns it with the cursor's row and
+    /// column (screen rows, 0-based).
+    fn cursor_after(input: &[u8]) -> (Crosswords<VoidListener>, (i32, usize)) {
+        let size = CrosswordsSize::new(5, 5);
+        let window_id = crate::event::WindowId::from(0);
+        let mut cw =
+            Crosswords::new(size, CursorShape::Block, VoidListener {}, window_id, 0, 10);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, input);
+        let pos = cw.grid.cursor.pos;
+        (cw, (pos.row.0, pos.col.0))
+    }
+
+    // CUU/CUD/CNL/CPL against the scroll region, as xterm does it: the
+    // move stops at a margin the cursor starts inside of, origin mode or
+    // not.
+
+    #[test]
+    fn cuu_stops_at_the_top_margin_from_inside_the_region() {
+        // Region rows 2-4 (1-based), cursor on row 3.
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[3;1HA\x1b[5A");
+        assert_eq!(pos, (1, 1));
+    }
+
+    #[test]
+    fn cuu_above_the_region_reaches_the_screen_top() {
+        let (_, pos) = cursor_after(b"\x1b[3;5r\x1b[2;1H\x1b[10A");
+        assert_eq!(pos, (0, 0));
+    }
+
+    #[test]
+    fn cuu_below_the_region_stops_at_its_top_margin() {
+        // xterm: at or below the top margin is enough.
+        let (_, pos) = cursor_after(b"\x1b[2;3r\x1b[5;1H\x1b[10A");
+        assert_eq!(pos, (1, 0));
+    }
+
+    #[test]
+    fn cud_stops_at_the_bottom_margin_from_inside_the_region() {
+        let (_, pos) = cursor_after(b"\x1b[1;3rA\x1b[10B");
+        assert_eq!(pos, (2, 1));
+    }
+
+    #[test]
+    fn cud_below_the_region_reaches_the_screen_bottom() {
+        let (_, pos) = cursor_after(b"\x1b[1;3r\x1b[4;1H\x1b[10B");
+        assert_eq!(pos, (4, 0));
+    }
+
+    #[test]
+    fn cud_above_the_region_stops_at_its_bottom_margin() {
+        let (_, pos) = cursor_after(b"\x1b[3;4r\x1b[1;1H\x1b[10B");
+        assert_eq!(pos, (3, 0));
+    }
+
+    #[test]
+    fn cuu_cud_without_a_region_clamp_to_the_screen() {
+        assert_eq!(cursor_after(b"\x1b[3;3H\x1b[9A").1, (0, 2));
+        assert_eq!(cursor_after(b"\x1b[3;3H\x1b[9B").1, (4, 2));
+        assert_eq!(cursor_after(b"\x1b[3;3H\x1b[1A").1, (1, 2));
+        assert_eq!(cursor_after(b"\x1b[3;3H\x1b[1B").1, (3, 2));
+    }
+
+    #[test]
+    fn decom_homes_the_cursor() {
+        // Set: to the region's top-left.
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[3;3H\x1b[?6h");
+        assert_eq!(pos, (1, 0));
+        // Reset: to the screen's.
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[?6l");
+        assert_eq!(pos, (0, 0));
+    }
+
+    #[test]
+    fn cuu_cud_in_origin_mode_move_relative_to_the_cursor() {
+        // Region rows 2-4; origin mode homes the cursor to row 2 (index
+        // 1). One row down is index 2: the move is relative, so the
+        // region's offset isn't added to it a second time.
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[B");
+        assert_eq!(pos, (2, 0));
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[3;1H\x1b[A");
+        assert_eq!(pos, (2, 0));
+        // And neither leaves the region.
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[10B");
+        assert_eq!(pos, (3, 0));
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[3;1H\x1b[10A");
+        assert_eq!(pos, (1, 0));
+    }
+
+    #[test]
+    fn cnl_cpl_clamp_like_cuu_cud_and_return_to_column_one() {
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[1;3H\x1b[E");
+        assert_eq!(pos, (2, 0));
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[3;3H\x1b[10F");
+        assert_eq!(pos, (1, 0));
+        let (_, pos) = cursor_after(b"\x1b[2;4r\x1b[2;3H\x1b[10E");
+        assert_eq!(pos, (3, 0));
+    }
+
+    #[test]
+    fn cuu_cud_reset_the_pending_wrap() {
+        for (input, row) in [
+            (&b"\x1b[3;1HABCDE\x1b[A"[..], 1),
+            (b"\x1b[3;1HABCDE\x1b[B", 3),
+        ] {
+            let (mut cw, pos) = cursor_after(input);
+            assert_eq!(pos, (row, 4));
+            assert!(!cw.grid.cursor.should_wrap);
+            cw.input('X');
+            assert_eq!(cw.grid[Line(row)][Column(4)].c(), 'X');
+            assert_eq!(cw.grid.cursor.pos.row, Line(row));
+        }
+    }
+
+    // DECSC saves origin mode with the cursor and DECRC restores it, as in
+    // xterm and kitty.
+
+    #[test]
+    fn decrc_restores_origin_mode() {
+        let (cw, _) = cursor_after(b"\x1b[?6h\x1b7\x1b[?6l\x1b8");
+        assert!(cw.mode().contains(Mode::ORIGIN));
+        let (cw, _) = cursor_after(b"\x1b7\x1b[?6h\x1b8");
+        assert!(!cw.mode().contains(Mode::ORIGIN));
+    }
+
+    #[test]
+    fn decrc_without_a_save_turns_origin_mode_off() {
+        let (cw, pos) = cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b8");
+        assert!(!cw.mode().contains(Mode::ORIGIN));
+        assert_eq!(pos, (0, 0));
+    }
+
+    #[test]
+    fn decrc_reads_the_restored_position_as_saved() {
+        // Saved at the top-left in origin mode with no region; a region
+        // set afterwards doesn't move where restoring puts the cursor,
+        // and the next CUP is in the region's rows.
+        let (mut cw, pos) = cursor_after(b"\x1b[?6h\x1b7\x1b[2;4r\x1b8");
+        assert_eq!(pos, (0, 0));
+        cw.input('X');
+        assert_eq!(cw.grid[Line(0)][Column(0)].c(), 'X');
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[1;1H");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(0)));
+    }
+
+    #[test]
+    fn each_screen_saves_its_own_origin_mode() {
+        // Entering the alt screen saves the primary's cursor, origin mode
+        // included; leaving restores it, whatever the program did.
+        let (cw, _) = cursor_after(b"\x1b[?1049h\x1b[?6h\x1b[?1049l");
+        assert!(!cw.mode().contains(Mode::ORIGIN));
+        let (cw, pos) =
+            cursor_after(b"\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b[?1049h\x1b[?6l\x1b[?1049l");
+        assert!(cw.mode().contains(Mode::ORIGIN));
+        assert_eq!(pos, (2, 1));
+        // The alt screen's DECSC doesn't touch the primary's.
+        let (cw, _) =
+            cursor_after(b"\x1b[?6h\x1b7\x1b[?1049h\x1b[?6l\x1b7\x1b[?1049l\x1b8");
+        assert!(cw.mode().contains(Mode::ORIGIN));
+    }
+
+    #[test]
+    fn reset_forgets_the_saved_origin_mode() {
+        let (cw, _) = cursor_after(b"\x1b[?6h\x1b7\x1bc\x1b8");
+        assert!(!cw.mode().contains(Mode::ORIGIN));
+    }
+
+    // Each screen has its own kitty keyboard flags stack (as in kitty);
+    // what `mode()` reports must follow the active one.
+
+    #[test]
+    fn alt_screen_switch_follows_its_own_kitty_flags() {
+        let size = CrosswordsSize::new(5, 5);
+        let window_id = crate::event::WindowId::from(0);
+        let mut cw =
+            Crosswords::new(size, CursorShape::Block, VoidListener {}, window_id, 0, 10);
+        let mut parser = crate::performer::handler::Processor::default();
+        let kitty = |cw: &Crosswords<VoidListener>| {
+            (cw.mode() & Mode::KITTY_KEYBOARD_PROTOCOL).bits()
+        };
+
+        // Primary: disambiguate.
+        parser.advance(&mut cw, b"\x1b[>1u");
+        assert_eq!(kitty(&cw), Mode::DISAMBIGUATE_ESC_CODES.bits());
+
+        // The alt screen starts with no flags.
+        parser.advance(&mut cw, b"\x1b[?1049h");
+        assert_eq!(kitty(&cw), 0);
+        assert_eq!(cw.keyboard_mode(), KeyboardModes::NO_MODE);
+
+        // Alt: disambiguate + event types.
+        parser.advance(&mut cw, b"\x1b[>3u");
+        assert_eq!(
+            kitty(&cw),
+            (Mode::DISAMBIGUATE_ESC_CODES | Mode::REPORT_EVENT_TYPES).bits()
+        );
+
+        // Back on the primary: its flags, not the alt screen's.
+        parser.advance(&mut cw, b"\x1b[?1049l");
+        assert_eq!(kitty(&cw), Mode::DISAMBIGUATE_ESC_CODES.bits());
+        assert_eq!(cw.keyboard_mode(), KeyboardModes::DISAMBIGUATE_ESC_CODES);
+
+        // And the alt screen kept its own.
+        parser.advance(&mut cw, b"\x1b[?1049h");
+        assert_eq!(
+            kitty(&cw),
+            (Mode::DISAMBIGUATE_ESC_CODES | Mode::REPORT_EVENT_TYPES).bits()
+        );
+    }
+
     #[test]
     fn swap_alt_reinterns_cursor_style_into_alt_table() {
         use crate::config::colors::{AnsiColor, ColorRgb};
@@ -5886,6 +7765,51 @@ mod tests {
         assert_eq!(cw.grid.style_of(&sq).bg, red);
     }
 
+    // A full snapshot used to clone every visible row into a fresh Vec,
+    // one allocation per row per frame while output scrolls. The rows
+    // already held by the snapshot keep their buffers across it.
+    #[test]
+    fn full_snapshot_reuses_the_row_buffers() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let lines = cw.grid.screen_lines();
+        let mut rows = Vec::new();
+        let mut row_styles = Vec::new();
+        let mut extras = rustc_hash::FxHashMap::default();
+        for line in 0..lines {
+            cw.input_str(&format!("{line}\r\n"));
+        }
+        snap(
+            &mut cw,
+            &TerminalDamage::Full,
+            &mut rows,
+            &mut row_styles,
+            &mut extras,
+        );
+        assert_eq!(rows.len(), lines);
+        let buffers: Vec<*const Square> = rows.iter().map(|r| r.inner.as_ptr()).collect();
+        let text = |rows: &Vec<Row<Square>>| -> Vec<char> {
+            rows[0].inner.iter().map(|c| c.c()).collect()
+        };
+        let first = text(&rows);
+
+        for line in lines..2 * lines {
+            cw.input_str(&format!("{line}\r\n"));
+        }
+        snap(
+            &mut cw,
+            &TerminalDamage::Full,
+            &mut rows,
+            &mut row_styles,
+            &mut extras,
+        );
+        let after: Vec<*const Square> = rows.iter().map(|r| r.inner.as_ptr()).collect();
+        assert_eq!(buffers, after, "a full snapshot reallocated its rows");
+        assert!(rows.iter().all(|r| r.dirty));
+        // The reused buffers carry the new content, not the old.
+        assert_ne!(text(&rows), first);
+    }
+
     #[test]
     fn snapshot_resolves_styles_per_row() {
         use crate::config::colors::{AnsiColor, ColorRgb};
@@ -5900,7 +7824,7 @@ mod tests {
         cw.terminal_attribute(Attr::Background(red));
         cw.input('x');
         let damage = cw.peek_damage_event().unwrap();
-        cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+        snap(&mut cw, &damage, &mut rows, &mut row_styles, &mut extras);
         cw.reset_damage();
         assert_eq!(row_styles.len(), rows.len());
         assert_eq!(row_styles[0][0].bg, red);
@@ -5914,7 +7838,7 @@ mod tests {
         cw.terminal_attribute(Attr::Background(blue));
         cw.input('z');
         let damage = cw.peek_damage_event().unwrap();
-        cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+        snap(&mut cw, &damage, &mut rows, &mut row_styles, &mut extras);
         cw.reset_damage();
         assert_eq!(row_styles[0][0].bg, red);
         assert_eq!(row_styles[1][0].bg, blue);
@@ -5924,10 +7848,1266 @@ mod tests {
         cw.swap_alt();
         let damage = cw.peek_damage_event().unwrap();
         assert!(matches!(damage, TerminalDamage::Full));
-        cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+        snap(&mut cw, &damage, &mut rows, &mut row_styles, &mut extras);
         cw.reset_damage();
         // The alt screen was cleared with the carried blue bg template.
         assert_eq!(row_styles[0][0].bg, blue);
+    }
+
+    // The copy resolves the styles of the rows it copies into values,
+    // so a frontend reads them as soon as the copy returns.
+    #[test]
+    fn snapshot_styles_are_resolved_by_the_copy() {
+        use crate::config::colors::{AnsiColor, ColorRgb};
+        use crate::crosswords::style::Style;
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut rows = Vec::new();
+        let mut row_styles = Vec::new();
+        let mut extras = rustc_hash::FxHashMap::default();
+        snap(
+            &mut cw,
+            &TerminalDamage::Full,
+            &mut rows,
+            &mut row_styles,
+            &mut extras,
+        );
+        let red = AnsiColor::Spec(ColorRgb { r: 250, g: 0, b: 0 });
+        cw.terminal_attribute(Attr::Background(red));
+        cw.input_str("xy");
+        let damage = cw.peek_damage_event().unwrap();
+        cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+        assert_eq!(row_styles[0][0].bg, red);
+        assert_eq!(row_styles[0][1].bg, red);
+        assert_eq!(row_styles[0][2], Style::default());
+    }
+
+    // DECTCEM alone is a change the renderer has to see: the frame is
+    // a partial one, and like a cursor move it copies no row, since no
+    // row changed. Repeating the state it is already in is not news.
+    #[test]
+    fn hiding_or_showing_the_cursor_is_damage() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.input_str("ab");
+        cw.goto(Line(2), Column(1));
+        cw.reset_damage();
+        for row in 0..cw.grid.screen_lines() {
+            cw.grid[Line(row as i32)].dirty = false;
+        }
+        let dirty = |cw: &Crosswords<VoidListener>| -> Vec<i32> {
+            (0..cw.grid.screen_lines() as i32)
+                .filter(|&row| cw.grid[Line(row)].dirty)
+                .collect()
+        };
+
+        parser.advance(&mut cw, b"\x1b[?25l");
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+        assert!(dirty(&cw).is_empty(), "no row changed, none is copied");
+        cw.reset_damage();
+
+        parser.advance(&mut cw, b"\x1b[?25l");
+        assert_eq!(cw.peek_damage_event(), None, "already hidden");
+
+        parser.advance(&mut cw, b"\x1b[?25h");
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+        assert!(dirty(&cw).is_empty());
+    }
+
+    // DECSCUSR and the blinking mode are the same kind of change: alone
+    // in a burst (fish's vi mode switching to a beam on insert) they are
+    // a frame for the terminal that sent them, which a UI-side redraw of
+    // the focused terminal would miss in a split. Repeating the current
+    // style is not news.
+    #[test]
+    fn changing_the_cursor_style_is_damage() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.input_str("ab");
+        cw.reset_damage();
+        for row in 0..cw.grid.screen_lines() {
+            cw.grid[Line(row as i32)].dirty = false;
+        }
+        let dirty = |cw: &Crosswords<VoidListener>| -> bool {
+            (0..cw.grid.screen_lines() as i32).any(|row| cw.grid[Line(row)].dirty)
+        };
+        let mut style = |cw: &mut Crosswords<VoidListener>, seq: &[u8]| {
+            parser.advance(cw, seq);
+            let damage = cw.peek_damage_event();
+            assert!(!dirty(cw), "no row changed, none is copied");
+            cw.reset_damage();
+            damage
+        };
+
+        // Steady beam, then the same again.
+        assert_eq!(style(&mut cw, b"\x1b[6 q"), Some(TerminalDamage::Partial));
+        assert_eq!(cw.cursor_shape, CursorShape::Beam);
+        assert_eq!(style(&mut cw, b"\x1b[6 q"), None, "already a steady beam");
+        // Blinking only.
+        assert_eq!(style(&mut cw, b"\x1b[5 q"), Some(TerminalDamage::Partial));
+        assert_eq!(style(&mut cw, b"\x1b[?12l"), Some(TerminalDamage::Partial));
+        assert_eq!(style(&mut cw, b"\x1b[?12l"), None, "already steady");
+        assert_eq!(style(&mut cw, b"\x1b[?12h"), Some(TerminalDamage::Partial));
+        // Shape only, back to a block.
+        assert_eq!(style(&mut cw, b"\x1b[1 q"), Some(TerminalDamage::Partial));
+        assert_eq!(cw.cursor_shape, CursorShape::Block);
+    }
+
+    // `CSI 0 SP q` is the default style, blinking included: an editor
+    // restoring it on exit gives back the configured
+    // blink, not a steady cursor.
+    #[test]
+    fn the_default_cursor_style_includes_its_blink() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.set_default_cursor_style(CursorShape::Underline, Some(true));
+        assert_eq!(
+            (cw.cursor_shape, cw.blinking_cursor),
+            (CursorShape::Underline, true)
+        );
+        parser.advance(&mut cw, b"\x1b[6 q");
+        assert_eq!(
+            (cw.cursor_shape, cw.blinking_cursor),
+            (CursorShape::Beam, false)
+        );
+        parser.advance(&mut cw, b"\x1b[0 q");
+        assert_eq!(
+            (cw.cursor_shape, cw.blinking_cursor),
+            (CursorShape::Underline, true)
+        );
+        // A reset goes back to the defaults too.
+        parser.advance(&mut cw, b"\x1b[2 q\x1bc");
+        assert_eq!(
+            (cw.cursor_shape, cw.blinking_cursor),
+            (CursorShape::Underline, true)
+        );
+    }
+
+    // With no blink configured the cursor is steady, and programs may
+    // make it blink: mode 12 is obeyed.
+    #[test]
+    fn unconfigured_blinking_is_steady_and_follows_mode_12() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.set_default_cursor_style(CursorShape::Block, None);
+        assert!(!cw.blinking_cursor, "steady by default");
+        parser.advance(&mut cw, b"\x1b[?12h");
+        assert!(cw.blinking_cursor, "mode 12 is obeyed");
+        parser.advance(&mut cw, b"\x1b[?12l");
+        assert!(!cw.blinking_cursor);
+        parser.advance(&mut cw, b"\x1b[1 q\x1b[0 q");
+        assert!(!cw.blinking_cursor, "the default is steady");
+    }
+
+    // A configured blink is the default and mode 12 is ignored: mode 12
+    // has no way back to the default. DECSCUSR, which has one, still applies.
+    #[test]
+    fn a_configured_blink_ignores_mode_12() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.set_default_cursor_style(CursorShape::Block, Some(false));
+        assert!(!cw.blinking_cursor);
+        cw.reset_damage();
+        parser.advance(&mut cw, b"\x1b[?12h");
+        assert!(!cw.blinking_cursor, "mode 12 is ignored");
+        assert_eq!(cw.peek_damage_event(), None, "nothing changed");
+        parser.advance(&mut cw, b"\x1b[1 q");
+        assert!(cw.blinking_cursor, "DECSCUSR still applies");
+        parser.advance(&mut cw, b"\x1b[0 q");
+        assert!(!cw.blinking_cursor, "back to the configured steady cursor");
+
+        cw.set_default_cursor_style(CursorShape::Block, Some(true));
+        assert!(
+            cw.blinking_cursor,
+            "following the defaults, it takes the new one"
+        );
+        parser.advance(&mut cw, b"\x1b[?12l");
+        assert!(cw.blinking_cursor, "mode 12 is ignored either way");
+    }
+
+    // A new default (a config reload) shows only while the cursor follows
+    // the defaults: a program's chosen style stays until it
+    // selects the default, which is then the new one.
+    #[test]
+    fn a_new_default_leaves_a_programs_cursor_alone() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[6 q");
+        cw.reset_damage();
+        cw.set_default_cursor_style(CursorShape::Underline, Some(false));
+        assert_eq!(
+            cw.cursor_shape,
+            CursorShape::Beam,
+            "the program's beam stays"
+        );
+        assert_eq!(cw.peek_damage_event(), None, "nothing on screen changed");
+        parser.advance(&mut cw, b"\x1b[0 q");
+        assert_eq!(cw.cursor_shape, CursorShape::Underline);
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+        cw.reset_damage();
+        // Following the defaults again, the next one shows right away.
+        cw.set_default_cursor_style(CursorShape::Block, Some(false));
+        assert_eq!(cw.cursor_shape, CursorShape::Block);
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+    }
+
+    // OSC 50 `CursorShape=` changes the shape like DECSCUSR, so it is
+    // damage too.
+    #[test]
+    fn osc_50_cursor_shape_is_damage() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.reset_damage();
+        parser.advance(&mut cw, b"\x1b]50;CursorShape=1\x07");
+        assert_eq!(cw.cursor_shape, CursorShape::Beam);
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+        cw.reset_damage();
+        parser.advance(&mut cw, b"\x1b]50;CursorShape=1\x07");
+        assert_eq!(cw.peek_damage_event(), None, "already a beam");
+    }
+
+    // A cursor move is a frame, for the cursor itself, and copies no
+    // row: the row it left and the row it is on did not change. A
+    // renderer that breaks runs at the cursor rebuilds both from the
+    // rows it already holds. Every way of moving the cursor behaves so.
+    #[test]
+    fn a_cursor_move_is_a_frame_that_copies_no_row() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        cw.input_str("ab");
+        cw.goto(Line(2), Column(0));
+        cw.input_str("cd");
+        cw.goto(Line(2), Column(1));
+        cw.reset_damage();
+        let mut rows = Vec::new();
+        let mut row_styles = Vec::new();
+        let mut extras = rustc_hash::FxHashMap::default();
+        snap(
+            &mut cw,
+            &TerminalDamage::Full,
+            &mut rows,
+            &mut row_styles,
+            &mut extras,
+        );
+        for row in &mut rows {
+            row.dirty = false;
+        }
+
+        // A tab is not among them: it writes into the cell it crosses.
+        let moves: [(&str, &[u8]); 9] = [
+            ("CUP", b"\x1b[1;2H"),
+            ("CUD", b"\x1b[B"),
+            ("CUU", b"\x1b[A"),
+            ("CUF", b"\x1b[C"),
+            ("CUB", b"\x1b[D"),
+            ("CHA", b"\x1b[3G"),
+            ("VPA", b"\x1b[3d"),
+            ("CR", b"\r"),
+            ("BS", b"\x1b[5G\x08"),
+        ];
+        for (name, bytes) in moves {
+            let before = cw.grid.cursor.pos;
+            parser.advance(&mut cw, bytes);
+            assert_ne!(cw.grid.cursor.pos, before, "{name} moved the cursor");
+            assert_eq!(
+                cw.peek_damage_event(),
+                Some(TerminalDamage::Partial),
+                "{name} is a frame"
+            );
+            cw.reset_damage();
+            snap(
+                &mut cw,
+                &TerminalDamage::Partial,
+                &mut rows,
+                &mut row_styles,
+                &mut extras,
+            );
+            assert!(rows.iter().all(|row| !row.dirty), "{name} copied a row");
+            assert_eq!(cw.peek_damage_event(), None, "{name} was consumed");
+        }
+    }
+
+    // A reverse scroll moves the vi cursor down with the region's rows.
+    // With the viewport scrolled into history the region reaches below
+    // the viewport, and the cursor must not follow it off screen.
+    #[test]
+    fn a_reverse_scroll_keeps_the_vi_cursor_in_a_scrolled_viewport() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        for line in 0..8 {
+            parser.advance(&mut cw, format!("{line}\r\n").as_bytes());
+        }
+        cw.toggle_vi_mode();
+        // Four lines shown, two in scrollback: rows -2 to 1.
+        cw.scroll_display(Scroll::Delta(2));
+        cw.vi_goto_pos(Pos::new(Line(1), Column(0)));
+        assert_eq!(cw.display_offset(), 2);
+
+        // Insert two lines at the top of the active area.
+        parser.advance(&mut cw, b"\x1b[1;1H\x1b[2L");
+        assert_eq!(cw.display_offset(), 2, "the viewport did not move");
+        assert_eq!(
+            cw.vi_mode_cursor.pos.row,
+            Line(1),
+            "the bottom row of the viewport, not of the region"
+        );
+        let cursor = cw.cursor();
+        assert_eq!(cursor.pos.row, Line(3), "drawn on the last viewport row");
+    }
+
+    // The alt screen has no scrollback and the primary viewport may be
+    // scrolled into it. A screen swap brings the vi cursor onto a row
+    // the new viewport shows, in both directions.
+    #[test]
+    fn a_screen_swap_keeps_the_vi_cursor_in_the_viewport() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        for line in 0..8 {
+            parser.advance(&mut cw, format!("{line}\r\n").as_bytes());
+        }
+        cw.toggle_vi_mode();
+        cw.scroll_display(Scroll::Delta(3));
+        cw.vi_goto_pos(Pos::new(Line(-3), Column(2)));
+        assert_eq!(cw.display_offset(), 3);
+
+        parser.advance(&mut cw, b"\x1b[?1049h");
+        assert!(cw.mode().contains(Mode::ALT_SCREEN));
+        assert_eq!(cw.history_size(), 0);
+        assert_eq!(cw.vi_mode_cursor.pos, Pos::new(Line(0), Column(2)));
+        assert_eq!(cw.cursor().pos, Pos::new(Line(0), Column(2)));
+
+        // Back on the primary screen the viewport is still rows -3 to 0.
+        cw.vi_goto_pos(Pos::new(Line(3), Column(1)));
+        parser.advance(&mut cw, b"\x1b[?1049l");
+        assert!(!cw.mode().contains(Mode::ALT_SCREEN));
+        assert_eq!(cw.display_offset(), 3);
+        assert_eq!(cw.vi_mode_cursor.pos, Pos::new(Line(0), Column(1)));
+        assert_eq!(cw.cursor().pos, Pos::new(Line(3), Column(1)));
+    }
+
+    // A tab on the last column writes the tab into the cell and leaves
+    // the cursor where it is, so the cell change itself has to be the
+    // damage: there is no cursor move to carry the frame.
+    #[test]
+    fn a_tab_on_the_last_column_is_damage() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        let last = cw.grid.columns();
+        parser.advance(&mut cw, format!("\x1b[1;{last}H").as_bytes());
+        assert_eq!(cw.grid.cursor.pos.col, Column(last - 1));
+        cw.reset_damage();
+        assert!(cw.peek_damage_event().is_none());
+
+        parser.advance(&mut cw, b"\t");
+        assert_eq!(cw.grid.cursor.pos.col, Column(last - 1), "no move");
+        assert_eq!(cw.grid[Line(0)][Column(last - 1)].c(), '\t');
+        assert!(cw.peek_damage_event().is_some(), "the cell changed");
+    }
+
+    // A scroll in a region anchored at the top goes through history,
+    // so a viewport scrolled back grows its offset and keeps showing
+    // the same scrollback rows. The fixed rows below the region keep
+    // their grid index and so move down the screen without changing;
+    // the region's damage does not cover them, the frame must be full.
+    #[test]
+    fn a_top_anchored_region_scroll_in_a_scrolled_viewport_is_full_damage() {
+        use crate::event::TerminalDamage;
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(12, 5),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            40,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+        for i in 0..9 {
+            parser.advance(&mut cw, format!("L{i}\r\n").as_bytes());
+        }
+        parser.advance(&mut cw, b"Lx");
+        cw.scroll_display(Scroll::Delta(1));
+        assert_eq!(cw.display_offset(), 1);
+        let mut rows = Vec::new();
+        let mut row_styles = Vec::new();
+        let mut extras = rustc_hash::FxHashMap::default();
+        cw.reset_damage();
+        snap(
+            &mut cw,
+            &TerminalDamage::Full,
+            &mut rows,
+            &mut row_styles,
+            &mut extras,
+        );
+        let text = |rows: &[Row<Square>]| -> Vec<String> {
+            rows.iter()
+                .map(|r| r.inner.iter().map(|s| s.c()).collect::<String>())
+                .map(|s| s.trim_end_matches(['\0', ' ']).to_string())
+                .collect()
+        };
+        assert_eq!(text(&rows), ["L4", "L5", "L6", "L7", "L8"]);
+
+        // Region rows 1 to 2, fixed rows 3 to 5; a linefeed at the
+        // region's bottom scrolls it.
+        parser.advance(&mut cw, b"\x1b[1;2r\x1b[2;1H\n");
+        assert_eq!(cw.display_offset(), 2, "the pin absorbed the scroll");
+        let peeked = cw.peek_damage_event();
+        assert_eq!(peeked, Some(TerminalDamage::Full));
+
+        cw.reset_damage();
+        snap(
+            &mut cw,
+            &peeked.unwrap(),
+            &mut rows,
+            &mut row_styles,
+            &mut extras,
+        );
+        let mut fresh = Vec::new();
+        let mut fresh_styles = Vec::new();
+        let mut fresh_extras = rustc_hash::FxHashMap::default();
+        snap(
+            &mut cw,
+            &TerminalDamage::Full,
+            &mut fresh,
+            &mut fresh_styles,
+            &mut fresh_extras,
+        );
+        // The scrollback rows stay, the region shows its new blank row,
+        // and the fixed row below it moved down by one.
+        assert_eq!(text(&fresh), ["L4", "L5", "L6", "", "L7"]);
+        assert_eq!(text(&rows), text(&fresh), "the kept snapshot is current");
+    }
+
+    // The legacy damage iterator names the line the cursor left. In vi
+    // mode that cursor can be on a scrollback row, which has no line
+    // of its own in the damage state; it must not be indexed.
+    #[test]
+    fn the_legacy_damage_handles_a_vi_cursor_that_left_scrollback() {
+        fn lines(cw: &mut Crosswords<VoidListener>) -> Vec<usize> {
+            match cw.damage() {
+                TermDamage::Partial(it) => it.map(|l| l.line).collect(),
+                TermDamage::Full => panic!("a cursor move is partial damage"),
+            }
+        }
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        for line in 0..8 {
+            parser.advance(&mut cw, format!("{line}\r\n").as_bytes());
+        }
+        assert!(cw.history_size() >= 3);
+        cw.toggle_vi_mode();
+        // Four screen lines, three in scrollback: rows -3 to 0 are shown.
+        cw.scroll_display(Scroll::Delta(3));
+        cw.vi_goto_pos(Pos::new(Line(-3), Column(0)));
+        let _ = cw.damage();
+        cw.reset_damage();
+        assert_eq!(cw.damage.last_cursor, Pos::new(Line(-3), Column(0)));
+
+        // Leaving a scrollback row names nothing: it has no line.
+        cw.vi_goto_pos(Pos::new(Line(0), Column(0)));
+        assert_eq!(cw.display_offset(), 3, "the viewport did not move");
+        assert_eq!(lines(&mut cw), Vec::<usize>::new());
+        cw.reset_damage();
+
+        // Leaving an active row names it, as the viewport line it is on.
+        cw.vi_goto_pos(Pos::new(Line(-1), Column(0)));
+        assert_eq!(cw.display_offset(), 3, "the viewport did not move");
+        assert_eq!(lines(&mut cw), vec![3], "grid row 0 is viewport line 3");
+    }
+
+    // The cursor a renderer draws sits on the left half of a wide
+    // character. In vi mode with the viewport scrolled, the vi cursor
+    // is on a scrollback row; the spacer check has to read that row,
+    // not the active-area row at the same viewport index.
+    #[test]
+    fn a_vi_cursor_on_a_wide_spacer_in_scrollback_moves_left() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, "中x\r\n".as_bytes());
+        for _ in 0..7 {
+            parser.advance(&mut cw, b"ab\r\n");
+        }
+        let history = cw.history_size();
+        assert!(history >= 5);
+        let wide_line = Line(-(history as i32));
+        assert_eq!(cw.grid[wide_line][Column(0)].c(), '中');
+        assert!(matches!(cw.grid[wide_line][Column(1)].wide(), Wide::Spacer));
+        assert_eq!(
+            cw.grid[Line(0)][Column(1)].c(),
+            'b',
+            "the active row under it is plain"
+        );
+
+        cw.toggle_vi_mode();
+        cw.scroll_display(Scroll::Delta(history as i32));
+        assert_eq!(cw.display_offset(), history);
+        cw.vi_goto_pos(Pos::new(wide_line, Column(1)));
+        assert_eq!(cw.display_offset(), history, "the viewport did not move");
+
+        let cursor = cw.cursor();
+        assert_eq!(cursor.pos.row, Line(0), "shown on the top viewport row");
+        assert_eq!(
+            cursor.pos.col,
+            Column(0),
+            "drawn on the wide character, not its spacer"
+        );
+    }
+
+    #[test]
+    fn a_region_scroll_down_damages_only_the_region() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[2;3r\x1b[2;1H");
+        cw.reset_damage();
+        for row in 0..cw.grid.screen_lines() {
+            cw.grid[Line(row as i32)].dirty = false;
+        }
+
+        parser.advance(&mut cw, b"\x1bM");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(crate::event::ScrollDamage {
+                start: 1,
+                end: 3,
+                delta: -1
+            }))
+        );
+        assert!(!cw.grid[Line(0)].dirty);
+        assert!(cw.grid[Line(1)].dirty, "the row the scroll cleared");
+        assert!(!cw.grid[Line(2)].dirty, "moved rows keep their own bit");
+        assert!(!cw.grid[Line(3)].dirty);
+
+        parser.advance(&mut cw, b"\x1b[r\x1b[1;1H");
+        cw.reset_damage();
+        parser.advance(&mut cw, b"\x1bM");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(crate::event::ScrollDamage {
+                start: 0,
+                end: 4,
+                delta: -1
+            }))
+        );
+        let (mut rows, mut styles, mut extras) = (
+            vec![Row::new(4); 4],
+            vec![Vec::new(); 4],
+            rustc_hash::FxHashMap::default(),
+        );
+        cw.reset_damage();
+        let rotation = cw.snapshot_visible(
+            &TerminalDamage::Partial,
+            &mut rows,
+            &mut styles,
+            &mut extras,
+        );
+        assert_eq!(rotation, None);
+        assert!(rows.iter().all(|row| row.dirty), "every row copied");
+
+        parser.advance(&mut cw, b"\x1bM\x1bM\x1bM\x1bM");
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+    }
+
+    #[test]
+    fn a_pending_scroll_needs_a_render() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"a\r\nb\r\nc\r\nd");
+        cw.reset_damage();
+        assert!(!cw.needs_render());
+        parser.advance(&mut cw, b"\x1bD");
+        assert!(matches!(
+            cw.peek_damage_event(),
+            Some(crate::event::TerminalDamage::Scroll(_))
+        ));
+        assert!(cw.needs_render());
+    }
+
+    #[test]
+    fn a_full_screen_linefeed_rotates_the_snapshot() {
+        use crate::event::{ScrollDamage, TerminalDamage};
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"a\r\nb\r\nc\r\nd");
+        let (mut rows, mut styles, mut extras) =
+            (Vec::new(), Vec::new(), rustc_hash::FxHashMap::default());
+        cw.reset_damage();
+        cw.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        rows.iter_mut().for_each(|row| row.dirty = false);
+
+        parser.advance(&mut cw, b"\r\ne");
+        let damage = cw.peek_damage_event().unwrap();
+        let scroll = ScrollDamage {
+            start: 0,
+            end: 4,
+            delta: 1,
+        };
+        assert_eq!(damage, TerminalDamage::Scroll(scroll));
+        cw.reset_damage();
+        assert_eq!(cw.peek_damage_event(), None);
+        let rotation = cw.snapshot_visible(&damage, &mut rows, &mut styles, &mut extras);
+        assert_eq!(rotation, Some(scroll));
+        let text: Vec<char> = rows.iter().map(|row| row.inner[0].c()).collect();
+        assert_eq!(text, ['b', 'c', 'd', 'e']);
+        let dirty: Vec<bool> = rows.iter().map(|row| row.dirty).collect();
+        assert_eq!(dirty, [false, false, false, true]);
+    }
+
+    #[test]
+    fn scrolls_add_up_until_a_screen_or_a_viewport_in_history() {
+        use crate::event::{ScrollDamage, TerminalDamage};
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b[4;1H");
+        cw.reset_damage();
+        cw.snapshot_visible(
+            &TerminalDamage::Full,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Default::default(),
+        );
+
+        parser.advance(&mut cw, b"\n\n");
+        cw.reset_damage();
+        parser.advance(&mut cw, b"\x1b[1;1H\x1bM\x1b[4;1H\n\n");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(ScrollDamage {
+                start: 0,
+                end: 4,
+                delta: 1,
+            }))
+        );
+        parser.advance(&mut cw, b"\n\n\n");
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+
+        let (mut rows, mut styles, mut extras) =
+            (Vec::new(), Vec::new(), rustc_hash::FxHashMap::default());
+        cw.reset_damage();
+        cw.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        cw.scroll_display(Scroll::Delta(2));
+        cw.reset_damage();
+        cw.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        parser.advance(&mut cw, b"\n");
+        assert_eq!(
+            cw.peek_damage_event(),
+            Some(TerminalDamage::Scroll(ScrollDamage {
+                start: 0,
+                end: 4,
+                delta: 0,
+            })),
+            "the viewport in history keeps its rows"
+        );
+    }
+
+    // Marking a range marks the rows of it that are on screen, as rows
+    // to copy and as a partial frame; the part in scrollback is left
+    // alone.
+    #[test]
+    fn damage_range_rows_marks_the_visible_rows() {
+        use crate::event::TerminalDamage;
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        for _ in 0..6 {
+            parser.advance(&mut cw, b"x\r\n");
+        }
+        assert!(
+            cw.history_size() >= 2,
+            "the rows above scrolled into history"
+        );
+        cw.reset_damage();
+        for row in -2..cw.grid.screen_lines() as i32 {
+            cw.grid[Line(row)].dirty = false;
+        }
+        let range = SelectionRange::new(
+            Pos::new(Line(-1), Column(0)),
+            Pos::new(Line(1), Column(2)),
+            false,
+        );
+        cw.damage_range_rows(&range);
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Partial));
+        assert!(!cw.grid[Line(-1)].dirty, "scrollback is not on screen");
+        assert!(cw.grid[Line(0)].dirty);
+        assert!(cw.grid[Line(1)].dirty);
+        assert!(!cw.grid[Line(2)].dirty);
+
+        // Scrolled back one line, the same range is one row lower on
+        // screen and its scrollback row is now visible.
+        cw.scroll_display(Scroll::Delta(1));
+        cw.reset_damage();
+        for row in -2..cw.grid.screen_lines() as i32 {
+            cw.grid[Line(row)].dirty = false;
+        }
+        cw.damage_range_rows(&range);
+        assert!(cw.grid[Line(-1)].dirty);
+        assert!(cw.grid[Line(0)].dirty);
+        assert!(cw.grid[Line(1)].dirty);
+        assert!(!cw.grid[Line(2)].dirty);
+    }
+
+    /// xorshift64*, enough randomness for an operation mix and a seed
+    /// that reproduces a failure.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len() as u64) as usize]
+        }
+    }
+
+    /// One random burst of terminal input, or a host action, applied
+    /// to `cw`. Returns a description for the failure message.
+    fn random_burst<T: EventListener>(
+        cw: &mut Crosswords<T>,
+        parser: &mut crate::performer::handler::Processor,
+        rng: &mut Rng,
+    ) -> String {
+        let cols = cw.grid.columns() as u64;
+        let lines = cw.grid.screen_lines() as u64;
+        match rng.below(40) {
+            0 => {
+                let delta = rng.below(7) as i32 - 3;
+                cw.scroll_display(Scroll::Delta(delta));
+                return format!("scroll_display({delta})");
+            }
+            1 if rng.below(4) == 0 => {
+                let c = 6 + rng.below(20) as usize;
+                let r = 3 + rng.below(6) as usize;
+                cw.resize(CrosswordsSize::new(c, r));
+                return format!("resize({c}x{r})");
+            }
+            _ => {}
+        }
+        let mut bytes = String::new();
+        let ops = 1 + rng.below(6);
+        for _ in 0..ops {
+            let op: String = match rng.below(26) {
+                0..=5 => {
+                    let n = 1 + rng.below(10);
+                    (0..n)
+                        .map(|_| {
+                            rng.pick(&[
+                                "a", "b", "Z", "9", " ", " ", "é", "中", "e\u{301}", "~",
+                            ])
+                        })
+                        .collect()
+                }
+                6 => "\r\n".into(),
+                7 => format!("\x1b[{};{}H", 1 + rng.below(lines), 1 + rng.below(cols)),
+                8 => format!(
+                    "\x1b[{}{}",
+                    1 + rng.below(3),
+                    rng.pick(&["A", "B", "C", "D"])
+                ),
+                9 => format!("\x1b[{}{}", 1 + rng.below(3), rng.pick(&["L", "M"])),
+                10 => format!("\x1b[{}{}", 1 + rng.below(4), rng.pick(&["@", "P", "X"])),
+                11 => rng.pick(&["\x1b[K", "\x1b[1K", "\x1b[2K"]).into(),
+                12 => rng
+                    .pick(&["\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[3J"])
+                    .into(),
+                13 => rng.pick(&["\x1bM", "\x1bD", "\x1bE"]).into(),
+                14 => {
+                    // Top-anchored regions take the history path with
+                    // fixed rows below them, so they come up often.
+                    let top = if rng.below(2) == 0 {
+                        1
+                    } else {
+                        1 + rng.below(lines.max(2) - 1)
+                    };
+                    let bottom = top + 1 + rng.below(lines - top);
+                    if rng.below(3) == 0 {
+                        "\x1b[r".into()
+                    } else {
+                        format!("\x1b[{top};{bottom}r")
+                    }
+                }
+                15 => rng
+                    .pick(&[
+                        "\x1b[0m",
+                        "\x1b[1m",
+                        "\x1b[4m",
+                        "\x1b[7m",
+                        "\x1b[31m",
+                        "\x1b[44m",
+                        "\x1b[38;2;10;20;30m",
+                        "\x1b[48;5;200m",
+                        "\x1b[39m",
+                        "\x1b[49m",
+                    ])
+                    .into(),
+                16 => rng.pick(&["\x1b[?1049h", "\x1b[?1049l"]).into(),
+                17 => rng.pick(&["\x1b[?25l", "\x1b[?25h"]).into(),
+                18 => format!("\x1b[{}{}", 1 + rng.below(3), rng.pick(&["S", "T"])),
+                19 => format!(
+                    "\x1b]8;;http://example/{}\x1b\\link\x1b]8;;\x1b\\",
+                    rng.below(5)
+                ),
+                20 => rng.pick(&["\x1b[?7l", "\x1b[?7h"]).into(),
+                21 => "\x1b#8".into(),
+                22 => rng.pick(&["\t", "\x08", "\x08\x08"]).into(),
+                23 => format!("\x1b[{}b", 1 + rng.below(5)),
+                24 => rng
+                    .pick(&["\x1b[4h", "\x1b[4l", "\x1b[?6h", "\x1b[?6l"])
+                    .into(),
+                _ => rng.pick(&["\x1b7", "\x1b8"]).into(),
+            };
+            bytes.push_str(&op);
+        }
+        parser.advance(cw, bytes.as_bytes());
+        bytes.escape_debug().to_string()
+    }
+
+    fn assert_occ_contract<T: EventListener>(cw: &Crosswords<T>, context: &str) {
+        for (i, row) in cw.grid.raw.rows().enumerate() {
+            if let Some(last) = row.inner.last() {
+                assert!(
+                    row.fill_tail
+                        || !(GridSquare::is_fill(last) && *last != Square::default()),
+                    "row {i}: ends in fill without the fill_tail hint: {context}"
+                );
+            }
+            let occ = row.occ().min(row.inner.len());
+            let tail = &row.inner[occ..];
+            let Some(first) = tail.first() else { continue };
+            let split = tail.iter().position(|c| c != first).unwrap_or(tail.len());
+            assert!(
+                tail[split..].iter().all(|c| *c == Square::default()),
+                "row {i}: cells past occ {} are not one fill then defaults: {context}",
+                row.occ
+            );
+        }
+    }
+
+    #[test]
+    fn occ_contract_holds_after_random_bursts() {
+        for seed in 1..=80u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            let mut cw = Crosswords::new(
+                CrosswordsSize::new(12, 5),
+                CursorShape::Block,
+                VoidListener {},
+                crate::event::WindowId::from(0),
+                0,
+                40,
+            );
+            let mut parser = crate::performer::handler::Processor::default();
+            for burst in 0..400 {
+                let what = random_burst(&mut cw, &mut parser, &mut rng);
+                assert_occ_contract(&cw, &format!("seed {seed}, burst {burst}: {what}"));
+            }
+        }
+    }
+
+    fn small_term(
+        cols: usize,
+    ) -> (
+        Crosswords<VoidListener>,
+        crate::performer::handler::Processor,
+    ) {
+        let cw = Crosswords::new(
+            CrosswordsSize::new(cols, 3),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        (cw, crate::performer::handler::Processor::default())
+    }
+
+    #[test]
+    fn default_erases_keep_occ_exact() {
+        let cases: &[(&[u8], usize)] = &[
+            (b"abcdef\x1b[K", 6),
+            (b"abcdef\x1b[1;3H\x1b[K", 2),
+            (b"abcdef\x1b[1;3H\x1b[2K", 0),
+            (b"abcdef\x1b[1;3H\x1b[J", 2),
+            (b"abcdef\x1b[1;5H\x1b[9X", 4),
+            (b"abcdef\x1b[1;5H\x1b[1X", 6),
+            (b"abcdef\x1b[1;3H\x1b[2P", 4),
+            (b"abcdef\x1b[1;3H\x1b[2@", 8),
+            (b"ab\x1b[1;6H\x1b[2@", 2),
+        ];
+        for (input, occ) in cases {
+            let (mut cw, mut parser) = small_term(10);
+            parser.advance(&mut cw, input);
+            assert_eq!(
+                cw.grid[Line(0)].occ(),
+                *occ,
+                "{}",
+                String::from_utf8_lossy(input).escape_debug()
+            );
+            assert_occ_contract(&cw, "deterministic");
+        }
+    }
+
+    fn row_cells(cw: &Crosswords<VoidListener>, y: i32) -> Vec<Square> {
+        cw.grid[Line(y)].inner.clone()
+    }
+
+    #[test]
+    fn colored_erase_is_fill_trimmed_on_shrink_and_extended_on_grow() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"ab\x1b[44m\x1b[K\x1b[0m\r\n");
+        assert_eq!(cw.grid[Line(0)].occ, 2);
+        let original = row_cells(&cw, 0);
+        assert!(original[2..].iter().all(|c| c.is_bg_only()));
+
+        assert!(assert_shrink_paths_agree(&cw, 9, "colored erase"));
+        cw.resize(CrosswordsSize::new(9, 3));
+        assert_eq!(cw.grid.history_size(), 0);
+        assert!(!cw.grid[Line(0)][Column(8)].wrapline());
+        assert_eq!(row_cells(&cw, 0), original[..9].to_vec());
+
+        cw.resize(CrosswordsSize::new(10, 3));
+        assert_eq!(row_cells(&cw, 0), original);
+    }
+
+    #[test]
+    fn colored_line_that_wraps_round_trips_its_fill() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"abcdefg\x1b[44m\x1b[K\x1b[0m\r\n");
+        let original = row_cells(&cw, 0);
+
+        assert_shrink_paths_agree(&cw, 5, "wrapping colored line");
+        cw.resize(CrosswordsSize::new(5, 3));
+        assert!(cw.grid[Line(0)][Column(4)].wrapline());
+        let continuation = row_cells(&cw, 1);
+        assert_eq!(continuation[0].c(), 'f');
+        assert_eq!(continuation[1].c(), 'g');
+        assert!(continuation[2..].iter().all(|c| c.is_bg_only()));
+
+        cw.resize(CrosswordsSize::new(10, 3));
+        assert_eq!(row_cells(&cw, 0), original);
+    }
+
+    #[test]
+    fn rows_reset_with_a_colored_template_take_the_same_shrink_on_both_paths() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"x\x1b[44m\r\n\r\n\r\n\r\n\x1b[0mab");
+        let rows_before = grid_cells(&cw).len();
+        assert!(assert_shrink_paths_agree(&cw, 9, "template reset rows"));
+        cw.resize(CrosswordsSize::new(9, 3));
+        assert_eq!(grid_cells(&cw).len(), rows_before);
+    }
+
+    #[test]
+    fn alt_screen_grow_extends_a_filled_row() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"\x1b[?1049h\x1b[44m\x1b[2J\x1b[0mhi");
+        cw.resize(CrosswordsSize::new(12, 3));
+        let fill = cw.grid[Line(1)][Column(0)];
+        assert!(GridSquare::is_fill(&fill) && fill != Square::default());
+        assert_eq!(cw.grid[Line(1)][Column(11)], fill);
+        assert_eq!(cw.grid[Line(0)][Column(11)], cw.grid[Line(0)][Column(9)]);
+    }
+
+    #[test]
+    fn delete_chars_past_line_end_keeps_cells_left_of_cursor() {
+        let (mut cw, mut parser) = small_term(10);
+        parser.advance(&mut cw, b"abcdefghij\x1b[1;6H\x1b[50P");
+        let text: String = (0..10).map(|x| cw.grid[Line(0)][Column(x)].c()).collect();
+        assert_eq!(text, "abcde\0\0\0\0\0");
+        assert_eq!(cw.grid[Line(0)].occ, 5);
+    }
+
+    #[test]
+    fn shrink_with_stale_occ_and_empty_tail_matches_full_reflow() {
+        let (mut fast, mut parser_a) = small_term(10);
+        let (mut full, mut parser_b) = small_term(10);
+        for cw_parser in [(&mut fast, &mut parser_a), (&mut full, &mut parser_b)] {
+            let (cw, parser) = cw_parser;
+            parser.advance(cw, b"abc\r\nde\r\nf");
+            cw.grid[Line(0)].occ = 10;
+        }
+        assert!(assert_shrink_paths_agree(&fast, 9, "stale occ"));
+        fast.resize(CrosswordsSize::new(9, 3));
+        full.resize(CrosswordsSize::new(9, 3));
+        assert_eq!(grid_cells(&fast), grid_cells(&full));
+        assert_eq!(fast.grid[Line(0)].occ, 9);
+    }
+
+    #[test]
+    fn shrink_after_default_erase_takes_fast_path() {
+        let (mut cw, mut parser) = small_term(10);
+        for i in 0..20 {
+            parser.advance(&mut cw, format!("ln{i}\x1b[K\r\n").as_bytes());
+        }
+        assert!(cw.grid.raw.rows().all(|row| row.occ <= 9));
+        let before = grid_cells(&cw);
+        cw.resize(CrosswordsSize::new(9, 3));
+        let after = grid_cells(&cw);
+        assert_eq!(before.len(), after.len());
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(&b[..9], &a[..]);
+        }
+    }
+
+    fn grid_rows(grid: &Grid<Square>) -> Vec<Vec<Square>> {
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        (top..=bottom)
+            .map(|y| grid[Line(y)].inner.clone())
+            .collect()
+    }
+
+    fn assert_shrink_paths_agree<T: EventListener>(
+        cw: &Crosswords<T>,
+        columns: usize,
+        context: &str,
+    ) -> bool {
+        let reflow = !cw.mode.contains(Mode::ALT_SCREEN);
+        let lines = cw.grid.screen_lines();
+        let fast_eligible = cw.grid.raw.rows().all(|row| {
+            row.occ() <= columns
+                || row.inner.get(columns..).is_none_or(|tail| {
+                    tail.iter().all(|c| GridSquare::is_empty(c) || c.is_fill())
+                })
+        });
+        let mut fast = cw.grid.clone();
+        let mut full = cw.grid.clone();
+        fast.track_reflow_remap = false;
+        full.track_reflow_remap = true;
+        fast.resize(reflow, lines, columns);
+        full.resize(reflow, lines, columns);
+        let (fr, ur) = (grid_rows(&fast), grid_rows(&full));
+        if fr != ur {
+            let show = |r: &Vec<Square>| -> String {
+                r.iter()
+                    .map(|c| {
+                        if c.is_bg_only() {
+                            'B'
+                        } else if c.style_id_checked().unwrap_or(0) != 0 && c.c() == '\0'
+                        {
+                            'S'
+                        } else if c.c() == '\0' {
+                            '.'
+                        } else {
+                            c.c()
+                        }
+                    })
+                    .collect::<String>()
+                    + if r.last().is_some_and(|c| c.wrapline()) {
+                        "~"
+                    } else {
+                        ""
+                    }
+            };
+            let before = grid_rows(&cw.grid);
+            panic!(
+                "paths differ ({} vs {} rows): {context}\nbefore:\n{}\nfast:\n{}\nfull:\n{}",
+                fr.len(),
+                ur.len(),
+                before.iter().map(show).collect::<Vec<_>>().join("\n"),
+                fr.iter().map(show).collect::<Vec<_>>().join("\n"),
+                ur.iter().map(show).collect::<Vec<_>>().join("\n"),
+            );
+        }
+        assert_eq!(fast.cursor.pos, full.cursor.pos, "{context}");
+        assert_eq!(
+            fast.cursor.should_wrap, full.cursor.should_wrap,
+            "{context}"
+        );
+        assert_eq!(fast.display_offset(), full.display_offset(), "{context}");
+        assert_eq!(fast.saved_cursor.pos, full.saved_cursor.pos, "{context}");
+        fast_eligible
+    }
+
+    fn grid_cells<T: EventListener>(cw: &Crosswords<T>) -> Vec<Vec<Square>> {
+        let top = cw.grid.topmost_line().0;
+        let bottom = cw.grid.bottommost_line().0;
+        (top..=bottom)
+            .map(|y| cw.grid[Line(y)].inner.clone())
+            .collect()
+    }
+
+    #[test]
+    fn shrink_fast_path_matches_full_reflow() {
+        let mut fast_hits = 0;
+        for seed in 1..=80u64 {
+            let mut rng_a = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut rng_b = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let make = || {
+                Crosswords::new(
+                    CrosswordsSize::new(16, 6),
+                    CursorShape::Block,
+                    VoidListener {},
+                    crate::event::WindowId::from(0),
+                    0,
+                    40,
+                )
+            };
+            let (mut fast, mut full) = (make(), make());
+            let mut parser_a = crate::performer::handler::Processor::default();
+            let mut parser_b = crate::performer::handler::Processor::default();
+            for burst in 0..120 {
+                let what = random_burst(&mut fast, &mut parser_a, &mut rng_a);
+                random_burst(&mut full, &mut parser_b, &mut rng_b);
+                let cols = fast.grid.columns();
+                if cols < 3 {
+                    continue;
+                }
+                let context = format!("seed {seed}, burst {burst}: {what}");
+                fast_hits +=
+                    assert_shrink_paths_agree(&fast, cols - 1, &context) as usize;
+                let lines = fast.grid.screen_lines();
+                fast.resize(CrosswordsSize::new(cols - 1, lines));
+                full.resize(CrosswordsSize::new(cols - 1, lines));
+                assert_eq!(grid_cells(&fast), grid_cells(&full), "{context}");
+                assert_occ_contract(&fast, &context);
+            }
+        }
+        assert!(fast_hits > 0);
+    }
+
+    // The snapshot a frontend keeps across frames, copying only the
+    // rows the damage names, must equal one taken from scratch after
+    // every burst. Any operation that changes a visible row without
+    // marking it shows up here as a stale row, with the seed and the
+    // burst that did it.
+    #[test]
+    fn an_incremental_snapshot_matches_a_fresh_one_after_random_bursts() {
+        use crate::event::TerminalDamage;
+        let mut rotations = 0;
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut cw = Crosswords::new(
+                CrosswordsSize::new(12, 5),
+                CursorShape::Block,
+                VoidListener {},
+                crate::event::WindowId::from(0),
+                0,
+                40,
+            );
+            let mut parser = crate::performer::handler::Processor::default();
+            let mut rows = Vec::new();
+            let mut row_styles = Vec::new();
+            let mut extras = rustc_hash::FxHashMap::default();
+            let mut history: std::collections::VecDeque<String> =
+                std::collections::VecDeque::new();
+            let mut previous: Vec<Vec<Square>> = Vec::new();
+            for burst in 0..400 {
+                let what = random_burst(&mut cw, &mut parser, &mut rng);
+                history.push_back(what);
+                if history.len() > 4 {
+                    history.pop_front();
+                }
+                // What the burst itself marked.
+                let full_before = cw.is_fully_damaged();
+                let offset = cw.display_offset() as i32;
+                let dirty_before: Vec<bool> = (0..cw.grid.screen_lines() as i32)
+                    .map(|y| cw.grid[Line(y - offset)].dirty)
+                    .collect();
+                // The frontends' order: peek, consume, copy.
+                let peeked = cw.peek_damage_event();
+                let damage = peeked.unwrap_or(TerminalDamage::Noop);
+                cw.reset_damage();
+                let rotation =
+                    cw.snapshot_visible(&damage, &mut rows, &mut row_styles, &mut extras);
+                if let Some(rotation) = rotation {
+                    assert!(
+                        matches!(damage, TerminalDamage::Scroll(_)),
+                        "a rotation the peek did not report: seed {seed}, burst {burst}"
+                    );
+                    rotation.rotate(&mut previous);
+                    rotations += 1;
+                }
+                let exposed =
+                    |y: usize| rotation.is_some_and(|r| r.exposed().contains(&y));
+
+                let mut fresh_rows = Vec::new();
+                let mut fresh_styles = Vec::new();
+                let mut fresh_extras = rustc_hash::FxHashMap::default();
+                snap(
+                    &mut cw,
+                    &TerminalDamage::Full,
+                    &mut fresh_rows,
+                    &mut fresh_styles,
+                    &mut fresh_extras,
+                );
+
+                let context = || {
+                    format!(
+                        "seed {seed}, burst {burst}, damage {damage:?}, last bursts {:?}",
+                        history
+                    )
+                };
+                // A burst that changed what is on screen must have been
+                // one the reader announces: the snapshot path above
+                // copies dirty rows even on a quiet frame, but the
+                // renderer is only woken when the peek says so.
+                let fresh_cells: Vec<Vec<Square>> =
+                    fresh_rows.iter().map(|row| row.inner.clone()).collect();
+                if fresh_cells != previous {
+                    assert!(
+                        peeked.is_some(),
+                        "the screen changed and no damage was reported: {}",
+                        context()
+                    );
+                }
+                // Every row that changed carried its own mark, or the
+                // frame was full.
+                for (y, fresh) in fresh_cells.iter().enumerate() {
+                    if previous.get(y) != Some(fresh) {
+                        assert!(
+                            full_before || dirty_before[y] || exposed(y),
+                            "row {y} changed without a mark: {}",
+                            context()
+                        );
+                    }
+                }
+                previous = fresh_cells;
+                assert_eq!(rows.len(), fresh_rows.len(), "{}", context());
+                for (y, (kept, fresh)) in rows.iter().zip(&fresh_rows).enumerate() {
+                    assert_eq!(kept.inner, fresh.inner, "row {y} cells: {}", context());
+                    assert_eq!(
+                        (
+                            kept.has_styles,
+                            kept.has_extras,
+                            kept.kitty_virtual_placeholder()
+                        ),
+                        (
+                            fresh.has_styles,
+                            fresh.has_extras,
+                            fresh.kitty_virtual_placeholder()
+                        ),
+                        "row {y} flags: {}",
+                        context()
+                    );
+                    assert_eq!(
+                        row_styles[y],
+                        fresh_styles[y],
+                        "row {y} styles: {}",
+                        context()
+                    );
+                    for sq in &fresh.inner {
+                        if let Some(id) = sq.extras_id_checked() {
+                            assert_eq!(
+                                extras.get(&id),
+                                fresh_extras.get(&id),
+                                "row {y} extras {id}: {}",
+                                context()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rotations > 100, "only {rotations} snapshots rotated");
     }
 
     #[test]
@@ -6192,12 +9372,17 @@ mod tests {
     #[test]
     fn semantic_prompt_marks_and_navigation() {
         use crate::crosswords::grid::row::SemanticPrompt;
+        use crate::crosswords::semantic::SemanticMark;
 
         let mut cw = make_crosswords();
         // Three prompts, each followed by two lines of output. The
         // 4-row screen pushes earlier prompts into scrollback.
         for _ in 0..3 {
-            cw.set_semantic_prompt(SemanticPrompt::Prompt);
+            cw.set_semantic_mark(SemanticMark::Prompt {
+                kind: SemanticPrompt::Prompt,
+                fresh_line: false,
+            });
+            cw.set_semantic_mark(SemanticMark::CommandEnd);
             cw.linefeed();
             cw.linefeed();
             cw.linefeed();
@@ -6258,9 +9443,9 @@ mod tests {
         );
         let mut processor = Processor::default();
 
-        // A prompt mark, a full A/B/C/D cycle with options, and a
-        // user var ("hello" in base64), bell-terminated like shells
-        // emit them.
+        // A prompt mark, a full A/B/C/D cycle with options, and an
+        // iTerm2 SetUserVar (not implemented, must be ignored without
+        // disturbing the marks), bell-terminated like shells emit them.
         let bytes = b"]133;A;aid=1prompt]133;Bcmd
 ]133;Cout
 ]133;D;0]1337;SetUserVar=foo=aGVsbG8=";
@@ -6268,7 +9453,6 @@ mod tests {
 
         assert_eq!(cw.grid[Line(0)].semantic_prompt, SemanticPrompt::Prompt);
         assert_eq!(cw.grid[Line(1)].semantic_prompt, SemanticPrompt::None);
-        assert_eq!(cw.user_vars.get("foo").map(String::as_str), Some("hello"));
     }
 
     #[test]
@@ -6277,8 +9461,8 @@ mod tests {
         for _ in 0..6 {
             cw.linefeed();
         }
-        // History rows keep their old length across column growth;
-        // simulate one narrower than the grid (#1713).
+        // No resize path leaves a row narrower than the grid, but a
+        // walk must survive one all the same (#1713); make one by hand.
         cw.grid[Line(-2)].inner.truncate(2);
         let start = Pos::new(Line(-3), Column(0));
         // Must not panic; may end early at the narrow row.
@@ -6288,15 +9472,6 @@ mod tests {
         // iteration instead of panicking.
         let stale = Pos::new(Line(-40), Column(0));
         assert_eq!(cw.grid.iter_from(stale).count(), 0);
-    }
-
-    #[test]
-    fn user_vars_are_stored() {
-        let mut cw = make_crosswords();
-        assert!(cw.user_vars.is_empty());
-        cw.set_user_var("k".to_string(), "v".to_string());
-        cw.set_user_var("k".to_string(), "v2".to_string());
-        assert_eq!(cw.user_vars.get("k").map(String::as_str), Some("v2"));
     }
 
     #[cfg(feature = "graphics")]
@@ -6314,28 +9489,95 @@ mod tests {
         let mut cw = make_crosswords();
 
         let glyf = minimal_glyf_bytes();
-        // E0A0 is the Powerline branch codepoint — in basic PUA.
-        let res = Handler::glyph_register(&mut cw, 0xE0A0, glyf_payload(glyf, 1000), 1);
+        // U+100000 is the first codepoint of the registration block.
+        let res = Handler::glyph_register(
+            &mut cw,
+            0x10_0000,
+            glyf_payload(glyf, 1000),
+            1,
+            Default::default(),
+        );
         assert!(res.is_ok());
         assert!(cw.glyph_registry.is_some());
-        assert!(registry_contains(&cw, 0xE0A0));
+        assert!(registry_contains(&cw, 0x10_0000));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_answers_an_unsupported_format() {
+        let (mut cw, events) = make_crosswords_with_events(2);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1b_25a1;r;cp=100003;fmt=woff2;AAAA\x1b\\");
+        assert_eq!(
+            pty_writes(&events),
+            vec![
+                "\x1b_25a1;r;cp=100003;status=1;reason=unsupported_format\x1b\\"
+                    .to_string()
+            ]
+        );
+        assert!(cw.glyph_registry.is_none());
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_registers_a_vector_glyph_from_the_wire() {
+        let (mut cw, events) = make_crosswords_with_events(2);
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(
+            &mut cw,
+            // A clip, a gradient fill and a butt/miter stroke: everything
+            // in the grammar survives the APC framing (no `;` inside).
+            b"\x1b_25a1;r;cp=100002;fmt=vg;vb=0,0,24,24;clip=1,nonzero:M0 0h12v24H0Z|fill=nonzero,rad(9 9 0 12 12 10 m 1 0 0 1 0 0 / 0 fg / 1 #e5534b80):M4 4h16v16H4Z|stroke=2/butt/miter,#e5534bff:M6 12h12\x1b\\",
+        );
+        assert_eq!(
+            pty_writes(&events),
+            vec!["\x1b_25a1;r;cp=100002;status=0\x1b\\".to_string()]
+        );
+        let stored = cw.glyph_registry.as_ref().unwrap().get(0x10_0002).unwrap();
+        assert!(matches!(
+            &*stored.payload,
+            rio_graphics::glyph::glyph_registry::StoredPayload::Vector { glyph }
+                if glyph.layers.len() == 3
+        ));
     }
 
     #[cfg(feature = "graphics")]
     #[cfg(feature = "graphics")]
     #[test]
-    fn glyph_protocol_register_rejects_non_pua() {
+    fn full_reset_clears_glyph_registrations() {
+        let mut cw = make_crosswords();
+        Handler::glyph_register(
+            &mut cw,
+            0x10_0000,
+            glyf_payload(minimal_glyf_bytes(), 1000),
+            1,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(registry_contains(&cw, 0x10_0000));
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"\x1bc");
+        assert!(!registry_contains(&cw, 0x10_0000));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_register_rejects_outside_the_block() {
         use crate::ansi::glyph_protocol::RegisterError;
         let mut cw = make_crosswords();
 
-        // 0x61 is 'a' — not in PUA. Registry must refuse.
-        let res = Handler::glyph_register(
-            &mut cw,
-            0x61,
-            glyf_payload(minimal_glyf_bytes(), 1000),
-            1,
-        );
-        assert_eq!(res, Err(RegisterError::OutOfNamespace));
+        // 'a', a Nerd Fonts icon in the basic PUA, PUA-A, and PUA-B past
+        // the block: all refused, and the registry is never allocated.
+        for cp in [0x61, 0xE0A0, 0xF_0000, 0x10_0400] {
+            let res = Handler::glyph_register(
+                &mut cw,
+                cp,
+                glyf_payload(minimal_glyf_bytes(), 1000),
+                1,
+                Default::default(),
+            );
+            assert_eq!(res, Err(RegisterError::OutOfNamespace));
+        }
         assert!(cw.glyph_registry.is_none());
     }
 
@@ -6356,7 +9598,13 @@ mod tests {
         v.extend_from_slice(&0i16.to_be_bytes());
         v.extend_from_slice(&0i16.to_be_bytes());
 
-        let res = Handler::glyph_register(&mut cw, 0xE0A0, glyf_payload(v, 1000), 1);
+        let res = Handler::glyph_register(
+            &mut cw,
+            0x10_0000,
+            glyf_payload(v, 1000),
+            1,
+            Default::default(),
+        );
         assert_eq!(res, Err(RegisterError::HintingUnsupported));
         // Decode failed before the registry was touched, so it stays
         // uninitialised.
@@ -6391,7 +9639,13 @@ mod tests {
         let mut cw = make_crosswords();
 
         let v = dense_glyf_bytes(MAX_DECODED_POINTS + 1);
-        let res = Handler::glyph_register(&mut cw, 0xE0A0, glyf_payload(v, 1000), 1);
+        let res = Handler::glyph_register(
+            &mut cw,
+            0x10_0000,
+            glyf_payload(v, 1000),
+            1,
+            Default::default(),
+        );
         assert_eq!(res, Err(RegisterError::OutlineTooLarge));
         assert!(cw.glyph_registry.is_none());
     }
@@ -6414,12 +9668,13 @@ mod tests {
         };
         let res = Handler::glyph_register(
             &mut cw,
-            0xE0A0,
+            0x10_0000,
             GlyphPayload::ColrV0 {
                 container,
                 upm: 1000,
             },
             1,
+            Default::default(),
         );
         assert_eq!(res, Err(RegisterError::OutlineTooLarge));
         assert!(cw.glyph_registry.is_none());
@@ -6436,15 +9691,16 @@ mod tests {
         };
         let res = Handler::glyph_register(
             &mut cw,
-            0xE0A0,
+            0x10_0000,
             GlyphPayload::ColrV0 {
                 container,
                 upm: 1000,
             },
             1,
+            Default::default(),
         );
         assert!(res.is_ok());
-        assert!(registry_contains(&cw, 0xE0A0));
+        assert!(registry_contains(&cw, 0x10_0000));
     }
 
     #[cfg(feature = "graphics")]
@@ -6464,16 +9720,18 @@ mod tests {
         let mut cw = make_crosswords();
         Handler::glyph_register(
             &mut cw,
-            0xE0A0,
+            0x10_0000,
             glyf_payload(minimal_glyf_bytes(), 1000),
             1,
+            Default::default(),
         )
         .unwrap();
         Handler::glyph_register(
             &mut cw,
-            0xE0A1,
+            0x10_0001,
             glyf_payload(minimal_glyf_bytes(), 1000),
             1,
+            Default::default(),
         )
         .unwrap();
         assert_eq!(registry_len(&cw), 2);
@@ -6494,18 +9752,19 @@ mod tests {
 
         // A width=2 registration must NOT reserve two cells: the
         // declared width is a render-time hint only, so the logical
-        // layout stays consistent with system wcwidth (PUA = 1). This
+        // layout stays consistent with system wcwidth (1 for the block). This
         // keeps the cursor / selection / copy in sync with width-unaware
         // consumers; the glyph overflows into the next cell in pixels at
         // render time.
         Handler::glyph_register(
             &mut cw,
-            0xE0A0,
+            0x10_0000,
             glyf_payload(minimal_glyf_bytes(), 1000),
             2,
+            Default::default(),
         )
         .unwrap();
-        Handler::input(&mut cw, '\u{E0A0}');
+        Handler::input(&mut cw, '\u{100000}');
 
         let row = cw.grid.cursor.pos.row;
         assert!(matches!(cw.grid[row][Column(0)].wide(), Wide::Narrow));
@@ -6516,25 +9775,326 @@ mod tests {
         );
     }
 
+    /// The registration the cell at (line, col) was printed with.
     #[cfg(feature = "graphics")]
-    #[test]
-    fn glyph_protocol_register_and_clear_mark_full_damage() {
-        let mut cw = make_crosswords();
-        cw.reset_damage();
-        assert!(!cw.is_fully_damaged());
+    fn bound_version<U: EventListener>(
+        cw: &Crosswords<U>,
+        line: i32,
+        col: usize,
+    ) -> Option<u32> {
+        let sq = cw.grid[Line(line)][Column(col)];
+        sq.extras_id()
+            .and_then(|id| cw.grid.extras_table.get(id))
+            .and_then(|extras| extras.glyph)
+    }
 
+    #[cfg(feature = "graphics")]
+    fn register_upm<U: EventListener>(cw: &mut Crosswords<U>, cp: u32, upm: u16) {
+        // Same outline, different upm: a different registration.
         Handler::glyph_register(
-            &mut cw,
-            0xE0A0,
-            glyf_payload(minimal_glyf_bytes(), 1000),
+            cw,
+            cp,
+            glyf_payload(minimal_glyf_bytes(), upm),
             1,
+            Default::default(),
         )
         .unwrap();
-        assert!(cw.is_fully_damaged(), "register must repaint (§7.3)");
+    }
+
+    #[cfg(feature = "graphics")]
+    fn current_version(cw: &Crosswords<VoidListener>, cp: u32) -> u32 {
+        cw.glyph_registry.as_ref().unwrap().get(cp).unwrap().version
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_binds_registrations_when_printed() {
+        // Spec §6.3: a cell keeps the registration it was printed with.
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        let first = current_version(&cw, 0x10_0000);
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
 
         cw.reset_damage();
-        Handler::glyph_clear(&mut cw, Some(0xE0A0));
-        assert!(cw.is_fully_damaged(), "clear must repaint (§7.3)");
+        register_upm(&mut cw, 0x10_0000, 2048);
+        let second = current_version(&cw, 0x10_0000);
+        // Registering changes nothing on screen, so nothing repaints
+        // (only the first registration does, see below).
+        assert!(!cw.is_fully_damaged());
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+
+        Handler::glyph_clear(&mut cw, Some(0x10_0000));
+        assert!(!cw.is_fully_damaged());
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+
+        assert_eq!(bound_version(&cw, 0, 0), Some(first));
+        assert_eq!(bound_version(&cw, 0, 1), Some(second));
+        // Printed with nothing registered: nothing to bind.
+        assert_eq!(bound_version(&cw, 0, 2), None);
+        // The text is the codepoint either way.
+        for col in 0..3 {
+            assert_eq!(cw.grid[Line(0)][Column(col)].c(), '\u{100000}');
+        }
+        let registry = cw.glyph_registry.as_ref().unwrap();
+        assert!(registry.get_version(first).is_some());
+        assert!(registry.get_version(second).is_some());
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_first_registration_repaints_once() {
+        // The renderer gets the registry through an event; one repaint
+        // covers text printed before it arrives.
+        let mut cw = make_crosswords();
+        cw.reset_damage();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        assert!(cw.is_fully_damaged());
+        cw.reset_damage();
+        register_upm(&mut cw, 0x10_0001, 1000);
+        assert!(!cw.is_fully_damaged());
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_text_printed_before_a_registration_stays_unbound() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0001, 1000);
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        register_upm(&mut cw, 0x10_0000, 1000);
+        assert_eq!(bound_version(&cw, 0, 0), None);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_binds_inside_a_bulk_print_run() {
+        // The bulk writers fill a run from one template; block
+        // codepoints leave the run so each gets its own binding.
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        register_upm(&mut cw, 0x10_0001, 1000);
+        let a = current_version(&cw, 0x10_0000);
+        let b = current_version(&cw, 0x10_0001);
+        parser.advance(&mut cw, "\u{e9}\u{100000}\u{100001}\u{e8}".as_bytes());
+        assert_eq!(bound_version(&cw, 0, 0), None);
+        assert_eq!(bound_version(&cw, 0, 1), Some(a));
+        assert_eq!(bound_version(&cw, 0, 2), Some(b));
+        assert_eq!(bound_version(&cw, 0, 3), None);
+        assert_eq!(cw.grid[Line(0)][Column(3)].c(), '\u{e8}');
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_binding_keeps_hyperlinks_and_marks() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        let version = current_version(&cw, 0x10_0000);
+        // Inside an OSC 8 link, then a combining mark on the same cell.
+        parser.advance(&mut cw, b"\x1b]8;;https://example.com\x1b\\");
+        parser.advance(&mut cw, "\u{100000}\u{301}".as_bytes());
+        let sq = cw.grid[Line(0)][Column(0)];
+        let extras = cw.grid.extras_table.get(sq.extras_id().unwrap()).unwrap();
+        assert_eq!(extras.glyph, Some(version));
+        assert_eq!(
+            extras.hyperlink.as_ref().unwrap().uri(),
+            "https://example.com"
+        );
+        assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(0))), ['\u{301}']);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_print_cache_shares_one_slot_and_only_for_plain_cells() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        let version = current_version(&cw, 0x10_0000);
+        let id = |cw: &Crosswords<VoidListener>, col| {
+            cw.grid[Line(0)][Column(col)].extras_id()
+        };
+        // Plain, linked, plain: the plain cells share one slot, the
+        // linked one keeps its link.
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        parser.advance(&mut cw, b"\x1b]8;;https://example.com\x1b\\");
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        parser.advance(&mut cw, b"\x1b]8;;\x1b\\");
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        assert_eq!(id(&cw, 0), id(&cw, 2));
+        assert_ne!(id(&cw, 0), id(&cw, 1));
+        let linked = cw.grid.extras_table.get(id(&cw, 1).unwrap()).unwrap();
+        assert_eq!(linked.glyph, Some(version));
+        assert!(linked.hyperlink.is_some());
+        let plain = cw.grid.extras_table.get(id(&cw, 2).unwrap()).unwrap();
+        assert_eq!(plain.glyph, Some(version));
+        assert!(plain.hyperlink.is_none());
+
+        // A new registration is a miss.
+        register_upm(&mut cw, 0x10_0000, 2048);
+        let second = current_version(&cw, 0x10_0000);
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        assert_eq!(bound_version(&cw, 0, 3), Some(second));
+        assert_eq!(bound_version(&cw, 0, 2), Some(version));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_print_cache_forgets_slots_the_sweep_frees() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        let version = current_version(&cw, 0x10_0000);
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        let freed = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
+        // Overwrite it, sweep, and give its slot to a link.
+        parser.advance(&mut cw, b"\rx");
+        cw.grid.reclaim_extras();
+        parser.advance(
+            &mut cw,
+            b"\r\x1b]8;;https://example.com\x1b\\y\x1b]8;;\x1b\\",
+        );
+        assert_eq!(cw.grid[Line(0)][Column(0)].extras_id(), Some(freed));
+        // Printing the glyph again must not reuse the link's slot.
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        assert_eq!(bound_version(&cw, 0, 1), Some(version));
+        let sq = cw.grid[Line(0)][Column(1)];
+        let extras = cw.grid.extras_table.get(sq.extras_id().unwrap()).unwrap();
+        assert!(extras.hyperlink.is_none());
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_overwritten_text_releases_its_registration() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        let first = current_version(&cw, 0x10_0000);
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        register_upm(&mut cw, 0x10_0000, 2048);
+        assert_eq!(cw.glyph_registry.as_ref().unwrap().retired_len(), 1);
+        // The only cell showing the first registration is overwritten.
+        parser.advance(&mut cw, b"\rx");
+        cw.reclaim_glyphs();
+        let registry = cw.glyph_registry.as_ref().unwrap();
+        assert!(registry.get_version(first).is_none());
+        assert_eq!(registry.retired_len(), 0);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_bounds_the_registrations_text_keeps_alive() {
+        // §9: replace and print a registration until MAX_RETIRED old ones
+        // are still on screen. The next is refused with `no_space` until
+        // the text using them is gone.
+        use crate::ansi::glyph_protocol::RegisterError;
+        use rio_graphics::glyph::glyph_registry::MAX_RETIRED;
+        let size = CrosswordsSize::new(80, 24);
+        let mut cw = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            100,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+        for upm in 1..=MAX_RETIRED as u16 + 1 {
+            register_upm(&mut cw, 0x10_0000, upm);
+            parser.advance(&mut cw, "\u{100000}".as_bytes());
+        }
+        let registry = cw.glyph_registry.clone().unwrap();
+        assert_eq!(registry.retired_len(), MAX_RETIRED);
+        let over = |cw: &mut Crosswords<VoidListener>| {
+            Handler::glyph_register(
+                cw,
+                0x10_0000,
+                glyf_payload(minimal_glyf_bytes(), 9999),
+                1,
+                Default::default(),
+            )
+        };
+        assert_eq!(over(&mut cw), Err(RegisterError::NoSpace));
+        // Every one of them is still shown.
+        assert_eq!(registry.retired_len(), MAX_RETIRED);
+
+        // A new codepoint is refused too, since it could be printed and
+        // cleared; the current one sent again adds nothing and succeeds.
+        assert_eq!(
+            Handler::glyph_register(
+                &mut cw,
+                0x10_0001,
+                glyf_payload(minimal_glyf_bytes(), 1000),
+                1,
+                Default::default(),
+            ),
+            Err(RegisterError::NoSpace)
+        );
+        register_upm(&mut cw, 0x10_0000, MAX_RETIRED as u16 + 1);
+        assert_eq!(registry.retired_len(), MAX_RETIRED);
+
+        // Overwrite the text that used them (all of it is on screen: 1025
+        // cells in 80 columns), and the space is back right away.
+        parser.advance(&mut cw, b"\x1b[H");
+        parser.advance(&mut cw, " ".repeat(80 * 14).as_bytes());
+        assert_eq!(over(&mut cw), Ok(()));
+        assert_eq!(registry.retired_len(), 1);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_bound_holds_when_clearing_retires() {
+        // Register, print, clear: every round retires one more glyph text
+        // shows, through `c` rather than a replacing `r`. The bound still
+        // has to stop it.
+        use crate::ansi::glyph_protocol::RegisterError;
+        use rio_graphics::glyph::glyph_registry::MAX_RETIRED;
+        // Every glyph printed stays on screen or in the scrollback.
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(80, 24),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            100,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+        let mut refused = false;
+        for round in 0..2 * MAX_RETIRED {
+            let registered = Handler::glyph_register(
+                &mut cw,
+                0x10_0000,
+                glyf_payload(minimal_glyf_bytes(), 1000 + round as u16),
+                1,
+                Default::default(),
+            );
+            if registered == Err(RegisterError::NoSpace) {
+                refused = true;
+                break;
+            }
+            registered.unwrap();
+            parser.advance(&mut cw, "\u{100000}".as_bytes());
+            Handler::glyph_clear(&mut cw, Some(0x10_0000));
+        }
+        let retired = cw.glyph_registry.as_ref().unwrap().retired_len();
+        assert!(retired <= MAX_RETIRED, "{retired} retired");
+        assert!(refused);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_full_reset_drops_retired_registrations() {
+        let mut cw = make_crosswords();
+        let mut parser = crate::performer::handler::Processor::default();
+        register_upm(&mut cw, 0x10_0000, 1000);
+        parser.advance(&mut cw, "\u{100000}".as_bytes());
+        register_upm(&mut cw, 0x10_0000, 2048);
+        let registry = cw.glyph_registry.clone().unwrap();
+        assert_eq!(registry.retired_len(), 1);
+        parser.advance(&mut cw, b"\x1bc");
+        assert_eq!(registry.retired_len(), 0);
+        assert!(registry.is_empty());
     }
 
     #[cfg(feature = "graphics")]
@@ -6543,22 +10103,24 @@ mod tests {
         let mut cw = make_crosswords();
         Handler::glyph_register(
             &mut cw,
-            0xE0A0,
+            0x10_0000,
             glyf_payload(minimal_glyf_bytes(), 1000),
             1,
+            Default::default(),
         )
         .unwrap();
         Handler::glyph_register(
             &mut cw,
-            0xE0A1,
+            0x10_0001,
             glyf_payload(minimal_glyf_bytes(), 1000),
             1,
+            Default::default(),
         )
         .unwrap();
 
-        Handler::glyph_clear(&mut cw, Some(0xE0A0));
-        assert!(!registry_contains(&cw, 0xE0A0));
-        assert!(registry_contains(&cw, 0xE0A1));
+        Handler::glyph_clear(&mut cw, Some(0x10_0000));
+        assert!(!registry_contains(&cw, 0x10_0000));
+        assert!(registry_contains(&cw, 0x10_0001));
     }
 
     #[test]
@@ -6806,6 +10368,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn osc8_hyperlink_uri_keeps_semicolons() {
+        use crate::performer::handler::Processor;
+
+        let size = CrosswordsSize::new(40, 5);
+        let window_id = crate::event::WindowId::from(0);
+        let mut cw = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            window_id,
+            0,
+            10_000,
+        );
+        let mut processor = Processor::default();
+
+        processor.advance(&mut cw, b"\x1b]8;;https://x.dev/a;b;\x07X\x1b]8;;\x07");
+
+        let hl = cw.cell_hyperlink(Line(0), Column(0)).expect("hyperlink");
+        assert_eq!(hl.uri(), "https://x.dev/a;b;");
+    }
+
+    #[test]
+    fn osc8_hyperlink_invalid_utf8_and_empty_uri_with_id() {
+        use crate::performer::handler::Processor;
+
+        let size = CrosswordsSize::new(40, 5);
+        let window_id = crate::event::WindowId::from(0);
+        let mut cw = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            window_id,
+            0,
+            10_000,
+        );
+        let mut processor = Processor::default();
+
+        processor.advance(
+            &mut cw,
+            b"\x1b]8;;https://a.example\x07A\
+              \x1b]8;;file:///caf\xe9\x07B\
+              \x1b]8;id=foo;\x07C\
+              \x1b]8;;\x07D",
+        );
+
+        let a = cw.cell_hyperlink(Line(0), Column(0)).expect("hyperlink");
+        assert_eq!(a.uri(), "https://a.example");
+        let b = cw.cell_hyperlink(Line(0), Column(1)).expect("hyperlink");
+        assert_eq!(b.uri(), "file:///caf\u{FFFD}");
+        // An empty URI with an id is invalid and leaves the link open.
+        let c = cw.cell_hyperlink(Line(0), Column(2)).expect("hyperlink");
+        assert_eq!(c.uri(), "file:///caf\u{FFFD}");
+        assert!(cw.cell_hyperlink(Line(0), Column(3)).is_none());
+    }
+
+    /// An OSC 8 over the payload budget is invalid end to end: it does
+    /// not open a link, and it does not close the one already open, so
+    /// the text that follows stays attributed to the open link. A link
+    /// exactly at the budget still opens through the parser's param
+    /// split and its fixed-buffer spill; the budget arithmetic itself
+    /// is pinned by the unit test in `performer::osc`.
+    #[test]
+    fn osc8_oversized_hyperlink_is_ignored() {
+        use crate::performer::handler::Processor;
+        use crate::performer::MAX_HYPERLINK_BYTES;
+
+        let size = CrosswordsSize::new(40, 5);
+        let window_id = crate::event::WindowId::from(0);
+        let mut cw = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener {},
+            window_id,
+            0,
+            10_000,
+        );
+        let mut processor = Processor::default();
+
+        let at_limit = format!(
+            "https://x.dev/{}",
+            "a".repeat(MAX_HYPERLINK_BYTES - 1 - "https://x.dev/".len())
+        );
+        let over = format!("{at_limit}a");
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1b]8;;https://a.example\x07A");
+        input.extend_from_slice(format!("\x1b]8;;{over}\x07B").as_bytes());
+        input.extend_from_slice(format!("\x1b]8;;{at_limit}\x07C").as_bytes());
+        input.extend_from_slice(b"\x1b]8;;\x07D");
+        processor.advance(&mut cw, &input);
+
+        let a = cw.cell_hyperlink(Line(0), Column(0)).expect("hyperlink");
+        assert_eq!(a.uri(), "https://a.example");
+        // The oversized open is ignored: the first link stays open over
+        // "B".
+        let b = cw.cell_hyperlink(Line(0), Column(1)).expect("hyperlink");
+        assert_eq!(b.uri(), "https://a.example");
+        // Exactly at the budget: opens, with the URI intact.
+        let c = cw.cell_hyperlink(Line(0), Column(2)).expect("hyperlink");
+        assert_eq!(c.uri(), at_limit);
+        assert!(cw.cell_hyperlink(Line(0), Column(3)).is_none());
+    }
+
     /// OSC 8 hyperlinks span multiple lines when the parser writes a
     /// linefeed in the middle of the link. The cells on both lines
     /// should carry the same `extras_id` (modulo the cells before /
@@ -6870,11 +10535,9 @@ mod tests {
             "Input should cause damage"
         );
 
-        // Reset damage to simulate a render cycle completing
+        // Reset damage to simulate a render cycle completing; it records
+        // the cursor position as rendered.
         cw.reset_damage();
-
-        // Update last cursor position to match current (simulating that cursor position was rendered)
-        cw.damage.last_cursor = cw.grid.cursor.pos;
 
         // Verify damage was cleared
         assert!(
@@ -6896,7 +10559,9 @@ mod tests {
 
         // Specifically check that it's not just cursor-only damage
         match damage {
-            Some(TerminalDamage::Partial) | Some(TerminalDamage::Full) => {
+            Some(TerminalDamage::Partial)
+            | Some(TerminalDamage::Full)
+            | Some(TerminalDamage::Scroll(_)) => {
                 // Good - line damage was registered
             }
             Some(TerminalDamage::CursorOnly) | Some(TerminalDamage::Noop) => {
@@ -7058,6 +10723,481 @@ mod tests {
                 "Old command should be cleared"
             );
         }
+    }
+
+    // Shrinking the columns wraps the cursor's line. The blank rows
+    // under the cursor take the wrap, so nothing goes to history, and
+    // the cursor follows its text down, still after the last character
+    // it was after. The saved cursor is only clamped to the new width,
+    // not reflowed. Growing back joins the line and the cursor follows.
+    #[test]
+    fn cursor_and_saved_cursor_after_a_reflow() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.input_str("abcdefghij");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+        assert!(cw.grid.cursor.should_wrap);
+        cw.save_cursor_position();
+
+        cw.resize(CrosswordsSize::new(5, 4));
+
+        let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len()).map(|c| row[Column(c)].c()).collect()
+        };
+        assert_eq!(cw.history_size(), 0, "the blank rows took the wrap");
+        assert_eq!(text(&cw, 0), "abcde");
+        assert!(cw.grid[Line(0)][Column(4)].wrapline());
+        assert_eq!(text(&cw, 1), "fghij");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(4)));
+        assert!(
+            cw.grid.cursor.should_wrap,
+            "still pending a wrap after the j"
+        );
+        assert_eq!(cw.grid.saved_cursor.pos, Pos::new(Line(0), Column(4)));
+
+        cw.resize(CrosswordsSize::new(10, 4));
+        assert_eq!(cw.history_size(), 0);
+        let joined = (0..4)
+            .find(|&line| cw.grid[Line(line)][Column(0)].c() == 'a')
+            .expect("the line came back on screen");
+        assert_eq!(text(&cw, joined), "abcdefghij");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(joined), Column(9)));
+        assert!(cw.grid.cursor.should_wrap);
+    }
+
+    // The same join when the cursor is not pending a wrap: a 13 cell
+    // line at 5 columns has its tail "klm" on the third row with the
+    // cursor after the m. Growing to 10 joins the first two rows; the
+    // tail follows with the cursor after it.
+    #[test]
+    fn a_rejoined_line_keeps_the_cursor_after_its_text() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.input_str("abcdefghij");
+        cw.resize(CrosswordsSize::new(5, 4));
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(4)));
+        // Three more cells wrap onto the next row: "klm" below "fghij".
+        cw.input_str("klm");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(3)));
+        assert!(!cw.grid.cursor.should_wrap);
+
+        cw.resize(CrosswordsSize::new(10, 4));
+        let text = |line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+        };
+        let first = (-(cw.history_size() as i32)..4)
+            .find(|&line| cw.grid[Line(line)][Column(0)].c() == 'a')
+            .expect("the line is somewhere");
+        assert_eq!(text(first), "abcdefghij");
+        assert!(cw.grid[Line(first)][Column(9)].wrapline());
+        assert_eq!(text(first + 1).trim_end_matches('\0'), "klm");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(first + 1), Column(3)));
+        assert!(!cw.grid.cursor.should_wrap);
+        assert!(first >= 0, "the joined line is on screen, not in history");
+    }
+
+    // The cursor inside a line that wrapped, with cells still after it
+    // on its row: the shrink carries the cursor with its cells to the
+    // next row, and the grow moves it back onto the joined row while
+    // the row below keeps the rest.
+    #[test]
+    fn a_cursor_inside_a_rejoined_line_lands_on_it() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.input_str("abcdefghijklm");
+        cw.goto(Line(0), Column(9));
+        cw.resize(CrosswordsSize::new(6, 4));
+        let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(cw.history_size(), 0, "the blank row took the wrap");
+        assert_eq!(text(&cw, 0), "abcdef");
+        assert_eq!(text(&cw, 1), "ghijkl");
+        assert_eq!(text(&cw, 2), "m");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(3)), "on the j");
+
+        cw.resize(CrosswordsSize::new(10, 4));
+        assert_eq!(cw.history_size(), 0);
+        assert_eq!(text(&cw, 0), "abcdefghij");
+        assert_eq!(text(&cw, 1), "klm");
+        assert_eq!(
+            cw.grid.cursor.pos,
+            Pos::new(Line(0), Column(9)),
+            "still on the j"
+        );
+        assert!(!cw.grid.cursor.should_wrap);
+    }
+
+    // When the joined rows overflow the screen and the rows under the
+    // cursor hold content, nothing is dropped: a grow must not destroy
+    // output. The joined line goes above the screen and the cursor,
+    // already on the top row, stays there; a program repositions its
+    // cursor on the resize.
+    #[test]
+    fn a_rejoin_that_overflows_the_screen_keeps_the_bottom_row() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(6, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.input_str("abcdefghijkl");
+        for word in ["ooo", "ppp", "qqq"] {
+            cw.carriage_return();
+            cw.linefeed();
+            cw.input_str(word);
+        }
+        // History: abcdef. Screen: ghijkl, ooo, ppp, qqq.
+        assert_eq!(cw.history_size(), 1);
+        cw.goto(Line(0), Column(3));
+
+        cw.resize(CrosswordsSize::new(10, 4));
+        let text = |line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(cw.history_size(), 1);
+        assert_eq!(text(-1), "abcdefghij");
+        assert_eq!(text(0), "kl");
+        assert_eq!(text(1), "ooo");
+        assert_eq!(text(2), "ppp");
+        assert_eq!(text(3), "qqq", "the bottom row survived the grow");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+    }
+
+    // Reported on #2058: a cursor in the middle of the top line, with
+    // blank rows under it, when the width shrinks. The cursor cannot
+    // move above the screen, so the blank rows at the bottom take the
+    // wrap instead and the cursor stays on its character. Growing back
+    // joins the line again under the cursor.
+    #[test]
+    fn a_shrink_keeps_a_top_row_cursor_on_its_character() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 3),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.input_str("abcdefghij");
+        cw.goto(Line(0), Column(3));
+        let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+
+        cw.resize(CrosswordsSize::new(4, 3));
+        assert_eq!(cw.history_size(), 0, "the blank rows took the wrap");
+        assert_eq!(text(&cw, 0), "abcd");
+        assert_eq!(text(&cw, 1), "efgh");
+        assert_eq!(text(&cw, 2), "ij");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(3)));
+        assert_eq!(cw.grid[cw.grid.cursor.pos].c(), 'd');
+
+        cw.resize(CrosswordsSize::new(10, 3));
+        assert_eq!(cw.history_size(), 0);
+        assert_eq!(text(&cw, 0), "abcdefghij");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(3)));
+        assert_eq!(cw.grid[cw.grid.cursor.pos].c(), 'd');
+    }
+
+    // Reported on #2058: a wide character before the cursor. The spacer
+    // pushes the wide character down, so the row keeps one cell fewer
+    // than the width, and the cursor has to move back by that many.
+    #[test]
+    fn a_shrink_moves_the_cursor_by_the_cells_the_row_kept() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 3),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        cw.input_str("abc\u{4e2d}def");
+        cw.goto(Line(0), Column(7));
+        assert_eq!(cw.grid[cw.grid.cursor.pos].c(), 'f');
+
+        cw.resize(CrosswordsSize::new(4, 3));
+        let cursor = cw.grid.cursor.pos;
+        assert_eq!(cw.grid[cursor].c(), 'f', "the cursor is still on the f");
+        // The rows: "abc" and a leading spacer, then the wide char with
+        // "de", then "f".
+        let row_of = |cw: &Crosswords<VoidListener>, c: char| -> i32 {
+            (-(cw.history_size() as i32)..3)
+                .find(|&line| {
+                    let row = &cw.grid[Line(line)];
+                    (0..row.len()).any(|col| row[Column(col)].c() == c)
+                })
+                .expect("the character is somewhere")
+        };
+        assert_eq!(row_of(&cw, 'f'), cursor.row.0);
+        assert_eq!(row_of(&cw, '\u{4e2d}'), row_of(&cw, 'e'));
+        assert_eq!(row_of(&cw, 'c'), row_of(&cw, '\u{4e2d}') - 1);
+        assert!(matches!(
+            cw.grid[Line(row_of(&cw, 'c'))][Column(3)].wide(),
+            crate::crosswords::square::Wide::LeadingSpacer
+        ));
+    }
+
+    // Reported on #2058: after `clear` the old output is in history
+    // and the prompt is on the top row. The shrink wraps the prompt
+    // line into the blank rows under it, and the grow back gives those
+    // rows back blank instead of sliding the cleared output onto the
+    // screen. The cursor ends after its text with no pending wrap, so
+    // the next character lands on the same row.
+    #[test]
+    fn a_round_trip_after_clear_keeps_the_history() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+        // `old` scrolls into history and the prompt starts on the top
+        // row, as after `clear`.
+        parser.advance(&mut cw, b"old\r\n\n\n\n\x1b[H$ abcdefg");
+        assert_eq!(cw.history_size(), 1);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+
+        cw.resize(CrosswordsSize::new(4, 4));
+        cw.resize(CrosswordsSize::new(10, 4));
+
+        let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(cw.history_size(), 1, "old stays cleared");
+        assert_eq!(text(&cw, -1), "old");
+        assert_eq!(text(&cw, 0), "$ abcdefg");
+        for line in 1..4 {
+            assert_eq!(text(&cw, line), "", "row {line} is blank again");
+        }
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+        assert!(!cw.grid.cursor.should_wrap, "the row has a column left");
+        parser.advance(&mut cw, b"h");
+        assert_eq!(text(&cw, 0), "$ abcdefgh");
+    }
+
+    // A long line in history wraps too when the width shrinks, but its
+    // new rows are history: they take no room from the screen and move
+    // no cursor. Otherwise a fragment of the cleared output surfaced
+    // right after `clear`.
+    #[test]
+    fn a_wrap_in_history_takes_no_room_from_the_screen() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"oldoldold1\r\n\n\n\n\x1b[H$ abcdefg");
+        assert_eq!(cw.history_size(), 1);
+
+        cw.resize(CrosswordsSize::new(4, 4));
+
+        let text = |cw: &Crosswords<VoidListener>, line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(cw.history_size(), 3, "the old line is three history rows");
+        assert_eq!(text(&cw, -3), "oldo");
+        assert_eq!(text(&cw, -1), "d1");
+        assert_eq!(text(&cw, 0), "$ ab");
+        assert_eq!(text(&cw, 1), "cdef");
+        assert_eq!(text(&cw, 2), "g");
+        assert_eq!(text(&cw, 3), "");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(1)));
+
+        cw.resize(CrosswordsSize::new(10, 4));
+        assert_eq!(cw.history_size(), 1);
+        assert_eq!(text(&cw, -1), "oldoldold1");
+        assert_eq!(text(&cw, 0), "$ abcdefg");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+    }
+
+    // With history above and blank room below, the shrink pays with
+    // the room and pushes nothing up. The grow back must then give back
+    // every history row the rejoin slid onto the screen, even when the
+    // rows it slid in outnumber the blank rows still left.
+    #[test]
+    fn a_grow_gives_back_every_row_it_slid_in_while_there_is_room() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        let mut parser = crate::performer::handler::Processor::default();
+        parser.advance(&mut cw, b"old1\r\nold2\r\n\n\n\n\x1b[H$ abcdefg");
+        assert_eq!(cw.history_size(), 2);
+
+        cw.resize(CrosswordsSize::new(4, 4));
+        assert_eq!(cw.history_size(), 2, "the blank rows took the wrap");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(2), Column(1)));
+        cw.resize(CrosswordsSize::new(10, 4));
+
+        let text = |line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(cw.history_size(), 2);
+        assert_eq!(text(-2), "old1");
+        assert_eq!(text(-1), "old2");
+        assert_eq!(text(0), "$ abcdefg");
+        assert_eq!(text(1), "");
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(9)));
+    }
+
+    // The other side of the rule: a screen full to the bottom has no
+    // room, so the shrink pushed rows into history and the grow back
+    // pulls them onto the screen again. The round trip is the identity
+    // either way.
+    #[test]
+    fn a_round_trip_on_a_full_screen_brings_its_rows_back() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        let rows = ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "$ abcdefg"];
+        for (i, word) in rows.iter().enumerate() {
+            if i > 0 {
+                cw.carriage_return();
+                cw.linefeed();
+            }
+            cw.input_str(word);
+        }
+        assert_eq!(cw.history_size(), 0);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(9)));
+
+        cw.resize(CrosswordsSize::new(5, 4));
+        assert_eq!(
+            cw.history_size(),
+            4,
+            "every row wrapped and nothing was blank"
+        );
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(4)));
+        cw.resize(CrosswordsSize::new(10, 4));
+
+        let text = |line: i32| -> String {
+            let row = &cw.grid[Line(line)];
+            (0..row.len())
+                .map(|c| row[Column(c)].c())
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        assert_eq!(cw.history_size(), 0, "the pushed rows came back");
+        for (i, word) in rows.iter().enumerate() {
+            assert_eq!(text(i as i32), *word);
+        }
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(3), Column(9)));
+        assert!(!cw.grid.cursor.should_wrap);
+    }
+
+    // A resize that keeps the columns rotates the selection with the
+    // rows it covers, through a grow that pulls history back and a
+    // shrink that pushes rows into it.
+    #[test]
+    fn a_selection_follows_its_text_through_a_lines_only_resize() {
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        for (i, word) in ["aaa", "bbb", "ccc", "ddd", "eee"].iter().enumerate() {
+            if i > 0 {
+                cw.carriage_return();
+                cw.linefeed();
+            }
+            cw.input_str(word);
+        }
+        assert_eq!(cw.history_size(), 1, "aaa scrolled into history");
+
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Pos::new(Line(1), Column(0)),
+            Side::Left,
+        );
+        selection.update(Pos::new(Line(1), Column(2)), Side::Right);
+        cw.selection = Some(selection);
+        assert_eq!(cw.selection_to_string().as_deref(), Some("ccc"));
+
+        cw.resize(CrosswordsSize::new(10, 6));
+        assert_eq!(cw.history_size(), 0, "the grow pulled aaa back on screen");
+        assert_eq!(cw.selection_to_string().as_deref(), Some("ccc"));
+
+        cw.resize(CrosswordsSize::new(10, 3));
+        assert_eq!(cw.selection_to_string().as_deref(), Some("ccc"));
+
+        // A column change cannot be followed and drops the selection.
+        cw.resize(CrosswordsSize::new(8, 3));
+        assert!(cw.selection.is_none());
     }
 
     #[test]
@@ -7353,6 +11493,39 @@ mod tests {
 
         select_simple(&mut term, (0, 0), (4, 4));
         assert_eq!(term.selection_to_string(), Some(String::from("a\n\n\nb")));
+    }
+
+    /// A selection of whole lines ends in its newline with no spare room
+    /// grown back by putting it in.
+    #[test]
+    fn a_lines_selection_ends_in_one_newline() {
+        let mut term = make_term_for_selection(3, 40);
+        for (i, c) in "hello".chars().enumerate() {
+            term.grid[Line(0)][Column(i)].set_c(c);
+        }
+        term.selection = Some(Selection::new(
+            SelectionType::Lines,
+            Pos::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        let s = term.selection_to_string().unwrap();
+        assert_eq!(s, "hello\n");
+        assert!(s.capacity() - s.len() <= s.len() / 8, "{}", s.capacity());
+    }
+
+    /// More blank rows than go in at once.
+    #[test]
+    fn a_long_run_of_blank_rows_between_content_is_preserved() {
+        for blank in [31, 32, 33, 64, 70] {
+            let mut term = make_term_for_selection(blank + 2, 3);
+            let grid = &mut term.grid;
+            grid[Line(0)][Column(0)].set_c('a');
+            grid[Line(blank as i32 + 1)][Column(1)].set_c('b');
+
+            select_simple(&mut term, (0, 0), (blank as i32 + 1, 2));
+            let want = format!("a{} b", "\n".repeat(blank + 1));
+            assert_eq!(term.selection_to_string(), Some(want), "{blank}");
+        }
     }
 
     /// When a row wraps into the next, the trailing-space buffer must carry
@@ -7963,24 +12136,33 @@ mod tests {
             10,
         );
 
-        Handler::set_current_directory(&mut term, "/tmp/a".into());
-        Handler::set_current_directory(&mut term, "/tmp/a".into());
+        let changes = || {
+            events
+                .borrow()
+                .iter()
+                .filter(
+                    |e| matches!(e, RioEvent::CurrentDirectoryChanged(route) if *route == 7),
+                )
+                .count()
+        };
 
-        let count = events
-            .borrow()
-            .iter()
-            .filter(
-                |e| matches!(e, RioEvent::CurrentDirectoryChanged(route) if *route == 7),
-            )
-            .count();
+        Handler::set_current_directory(&mut term, Some("/tmp/a".into()));
+        Handler::set_current_directory(&mut term, Some("/tmp/a".into()));
         assert_eq!(
-            count, 1,
+            changes(),
+            1,
             "a repeated OSC 7 for the same directory must not re-emit"
         );
         assert_eq!(
             term.current_directory.as_deref(),
             Some(std::path::Path::new("/tmp/a"))
         );
+
+        // Forgetting the directory is a change too, but only once.
+        Handler::set_current_directory(&mut term, None);
+        Handler::set_current_directory(&mut term, None);
+        assert_eq!(changes(), 2, "clearing a known directory emits once");
+        assert_eq!(term.current_directory, None);
     }
 
     #[test]
@@ -8244,8 +12426,7 @@ mod tests {
         assert_eq!(cw.grid.cursor.pos.col, Column(2));
         assert!(!cw.grid.cursor.should_wrap);
         // VS16 still attached as combining mark to the base cell.
-        let extras_id = cw.grid[row][Column(0)].extras_id();
-        assert!(extras_id.is_some());
+        assert_eq!(cw.grid.marks_at(Pos::new(row, Column(0))), &['\u{FE0F}']);
     }
 
     #[test]
@@ -8527,11 +12708,7 @@ mod tests {
     }
 
     fn extras_of(cw: &Crosswords<VoidListener>, line: i32, col: usize) -> Vec<char> {
-        cw.grid[Line(line)][Column(col)]
-            .extras_id()
-            .and_then(|id| cw.grid.extras_table.get(id))
-            .map(|e| e.zerowidth.clone())
-            .unwrap_or_default()
+        cw.grid.marks_at(Pos::new(Line(line), Column(col))).to_vec()
     }
 
     /// ZWJ emoji occupy one two-cell slot under mode 2027 (GB11),
@@ -8578,6 +12755,67 @@ mod tests {
         // Third RI: fresh narrow cell (parity even at the boundary).
         assert_eq!(cw.grid[Line(0)][Column(2)].c(), '\u{1F1E6}');
         assert_eq!(cw.grid[Line(0)][Column(2)].wide(), Wide::Narrow);
+    }
+
+    /// With autowrap off, a codepoint that would widen the last column's
+    /// cell is dropped: there's no room for it to grow, nor a next row to
+    /// move to. Elsewhere, or with autowrap on, it still widens.
+    #[test]
+    fn mode_2027_no_room_to_widen_drops_the_codepoint() {
+        use crate::performer::handler::Handler;
+        for (base, joins) in [('\u{2764}', '\u{FE0F}'), ('\u{1F1FA}', '\u{1F1F8}')] {
+            let mut cw = term_2027(4, 2);
+            cw.mode.remove(Mode::LINE_WRAP);
+            for c in ['a', 'b', 'c', base, joins] {
+                cw.input(c);
+            }
+            let cell = cw.grid[Line(0)][Column(3)];
+            assert_eq!((cell.c(), cell.wide()), (base, Wide::Narrow), "{base}");
+            assert!(extras_of(&cw, 0, 3).is_empty(), "{base}");
+            assert_eq!(cw.grid[Line(1)][Column(0)].c(), '\0', "{base}");
+
+            // Not in the last column: it widens.
+            let mut cw = term_2027(4, 2);
+            cw.mode.remove(Mode::LINE_WRAP);
+            for c in ['a', base, joins] {
+                cw.input(c);
+            }
+            assert_eq!(cw.grid[Line(0)][Column(1)].wide(), Wide::Wide, "{base}");
+            assert_eq!(extras_of(&cw, 0, 1), [joins], "{base}");
+
+            // With autowrap on: it moves to the next row, wide.
+            let mut cw = term_2027(4, 2);
+            for c in ['a', 'b', 'c', base, joins] {
+                cw.input(c);
+            }
+            assert_eq!(cw.grid[Line(1)][Column(0)].c(), base, "{base}");
+            assert_eq!(cw.grid[Line(1)][Column(0)].wide(), Wide::Wide, "{base}");
+            assert_eq!(extras_of(&cw, 1, 0), [joins], "{base}");
+        }
+    }
+
+    /// CBT moves to the tab stop before the cursor, or the first column
+    /// when there's none, and drops a pending wrap.
+    #[test]
+    fn backward_tab_drops_a_pending_wrap() {
+        use crate::performer::handler::Handler;
+        let mut cw = new_term(10, 2);
+        for c in "abcdefghij".chars() {
+            cw.input(c);
+        }
+        assert!(cw.grid.cursor.should_wrap);
+        cw.move_backward_tabs(1);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(8)));
+        assert!(!cw.grid.cursor.should_wrap);
+        cw.input('X');
+        assert_eq!(cw.grid[Line(0)][Column(8)].c(), 'X');
+        assert_eq!(cw.grid[Line(1)][Column(0)].c(), '\0');
+
+        // No tab stop before it: the first column.
+        cw.clear_tabs(TabulationClearMode::All);
+        cw.goto(Line(1), Column(5));
+        cw.move_backward_tabs(1);
+        assert_eq!(cw.grid.cursor.pos, Pos::new(Line(1), Column(0)));
     }
 
     /// Indic conjuncts join across the linker (GB9c) and the cluster
@@ -8838,11 +13076,10 @@ mod tests {
                     (0..COLS)
                         .map(|c| {
                             let sq = cw.grid[Line(r as i32)][Column(c)];
-                            let zw = sq
-                                .extras_id()
-                                .and_then(|id| cw.grid.extras_table.get(id))
-                                .map(|e| e.zerowidth.clone())
-                                .unwrap_or_default();
+                            let zw = cw
+                                .grid
+                                .marks_at(Pos::new(Line(r as i32), Column(c)))
+                                .to_vec();
                             (sq.c(), sq.wide() as u8, zw)
                         })
                         .collect()
@@ -8937,6 +13174,30 @@ mod tests {
         }
     }
 
+    fn snapshot_matches_fresh(
+        cw: &mut Crosswords<VoidListener>,
+        rows: &mut Vec<Row<Square>>,
+    ) -> Option<crate::event::ScrollDamage> {
+        use crate::event::TerminalDamage;
+        let damage = cw.peek_damage_event().unwrap_or(TerminalDamage::Noop);
+        cw.reset_damage();
+        let mut styles = vec![Vec::new(); rows.len()];
+        let rotation =
+            cw.snapshot_visible(&damage, rows, &mut styles, &mut Default::default());
+        let mut fresh = Vec::new();
+        cw.snapshot_visible(
+            &TerminalDamage::Full,
+            &mut fresh,
+            &mut Vec::new(),
+            &mut Default::default(),
+        );
+        for (y, (kept, fresh)) in rows.iter().zip(&fresh).enumerate() {
+            assert_eq!(kept.inner, fresh.inner, "row {y}");
+        }
+        rows.iter_mut().for_each(|row| row.dirty = false);
+        rotation
+    }
+
     fn scrolled_back_term() -> Crosswords<VoidListener> {
         use crate::crosswords::grid::Scroll;
         use crate::performer::handler::Handler;
@@ -8989,48 +13250,75 @@ mod tests {
     /// only the region lines are damaged, not the whole screen.
     #[test]
     fn pinned_viewport_absorbs_history_scroll() {
+        use crate::event::{ScrollDamage, TerminalDamage};
         use crate::performer::handler::Handler;
         let mut cw = new_term(10, 6);
-        for _ in 0..20 {
+        for i in 0..20 {
+            cw.input((b'a' + i as u8) as char);
             cw.linefeed();
+            cw.carriage_return();
         }
         cw.scroll_display(crate::crosswords::grid::Scroll::Delta(5));
         assert_eq!(cw.display_offset(), 5);
-        cw.reset_damage();
+        let mut rows = Vec::new();
+        snapshot_matches_fresh(&mut cw, &mut rows);
 
         // Region 0..5 with a fixed bottom line: rows rotate into
-        // history and offset grows in lockstep while under the cap.
+        // history and offset grows in lockstep while under the cap, so
+        // the same rows stay on screen: a rotation by zero, no row to
+        // copy.
         cw.set_scrolling_region(1, Some(5));
         cw.grid.cursor.pos = Pos::new(Line(4), Column(0));
         cw.linefeed();
         assert_eq!(cw.display_offset(), 6, "pin did not absorb the scroll");
         assert!(cw.display_offset() <= cw.history_size());
-        assert!(
-            !matches!(cw.peek_damage_event(), Some(TerminalDamage::Full)),
-            "absorbed scroll needs no full repaint"
-        );
+        let still = ScrollDamage {
+            start: 0,
+            end: 6,
+            delta: 0,
+        };
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Scroll(still)));
+        assert_eq!(snapshot_matches_fresh(&mut cw, &mut rows), Some(still));
     }
 
     /// At the history cap the pinned offset clamps and the whole
-    /// scrolled-back view slides one row: every visible row changes
-    /// while region damage only covers active-area lines. That frame
-    /// must be full damage or the view keeps stale rows.
+    /// scrolled-back view slides one row: the snapshot rotates every
+    /// visible row by one and copies the row that came in below. With
+    /// the fixed row below the region on screen, the rows above it slid
+    /// while it stayed, which is full damage.
     #[test]
-    fn pinned_viewport_slide_at_cap_is_full_damage() {
+    fn pinned_viewport_slide_at_cap_rotates_the_view() {
+        use crate::event::{ScrollDamage, TerminalDamage};
         use crate::performer::handler::Handler;
         let mut cw = scrolled_back_term();
         let cap = cw.history_size();
         assert_eq!(cw.display_offset(), cap, "expected offset pinned at cap");
+        let mut rows = Vec::new();
+        cw.mark_fully_damaged();
+        snapshot_matches_fresh(&mut cw, &mut rows);
 
         cw.set_scrolling_region(1, Some(5));
         cw.grid.cursor.pos = Pos::new(Line(4), Column(0));
         cw.linefeed();
         assert_eq!(cw.history_size(), cap, "history can no longer grow");
         assert_eq!(cw.display_offset(), cap, "offset must clamp at the cap");
-        assert!(
-            matches!(cw.peek_damage_event(), Some(TerminalDamage::Full)),
-            "slid view must be fully damaged"
-        );
+        let slid = ScrollDamage {
+            start: 0,
+            end: 6,
+            delta: 1,
+        };
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Scroll(slid)));
+        assert_eq!(snapshot_matches_fresh(&mut cw, &mut rows), Some(slid));
+        assert_eq!(rows.iter().filter(|row| row.dirty).count(), 0);
+
+        cw.scroll_display(crate::crosswords::grid::Scroll::Bottom);
+        cw.scroll_display(crate::crosswords::grid::Scroll::Delta(2));
+        snapshot_matches_fresh(&mut cw, &mut rows);
+        cw.set_scrolling_region(1, Some(3));
+        cw.grid.cursor.pos = Pos::new(Line(2), Column(0));
+        cw.linefeed();
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+        snapshot_matches_fresh(&mut cw, &mut rows);
     }
 
     /// Growing the viewport pulls rows from history; the offset must
@@ -9052,7 +13340,7 @@ mod tests {
     }
 
     /// Consuming a frame records the cursor position it carried:
-    /// without that, every subsequent peek reports CursorOnly and
+    /// without that, every subsequent peek reports the move again and
     /// each PTY drain fires a redraw event forever.
     #[test]
     fn reset_damage_quiesces_cursor_events() {
@@ -9106,8 +13394,10 @@ mod tests {
         let cell = cw.grid[Line(0)][Column(0)];
         assert_eq!(cell.c(), '\u{261D}');
         assert_eq!(cell.wide(), Wide::Wide);
-        let extras = cw.grid.extras_table.get(cell.extras_id().unwrap()).unwrap();
-        assert_eq!(extras.zerowidth, vec!['\u{1F3FB}']);
+        assert_eq!(
+            cw.grid.marks_at(Pos::new(Line(0), Column(0))),
+            &['\u{1F3FB}']
+        );
         assert_eq!(cw.grid.cursor.pos.col, col_after_modifier);
     }
 
@@ -9162,20 +13452,67 @@ mod tests {
     /// space stops being a per-occurrence budget.
     #[test]
     fn extras_intern_by_content() {
+        let mut cw = new_term(10, 2);
+        let extras = |glyph| crate::crosswords::square::Extras {
+            glyph: Some(glyph),
+            ..Default::default()
+        };
+        let a = cw.grid.alloc_extras(extras(1));
+        let b = cw.grid.alloc_extras(extras(1));
+        assert_eq!(a, b);
+        let c = cw.grid.alloc_extras(extras(2));
+        assert_ne!(a, c);
+    }
+
+    /// Combining marks are stored per cell on the row and take no
+    /// extras slot.
+    #[test]
+    fn combining_marks_live_on_the_row() {
         use crate::performer::handler::Handler;
         let mut cw = new_term(10, 2);
+        for c in ['e', '\u{301}', 'e', '\u{301}', 'e', '\u{302}'] {
+            cw.input(c);
+        }
+        for (col, mark) in [(0, '\u{301}'), (1, '\u{301}'), (2, '\u{302}')] {
+            let pos = Pos::new(Line(0), Column(col));
+            assert_eq!(cw.grid.marks_at(pos), &[mark]);
+            assert!(cw.grid[pos].extras_id().is_none());
+        }
+    }
+
+    /// A run of combining marks on one base stops growing the cell at
+    /// the cap: the extra marks are consumed, not printed as cells, and
+    /// neither time nor the extras table grows with the run length.
+    #[test]
+    fn combining_marks_per_cell_are_capped() {
+        let mut cw = new_term(10, 2);
         cw.input('e');
-        cw.input('\u{301}');
+        for _ in 0..4096 {
+            cw.input('\u{301}');
+        }
+        let marks = cw.grid.marks_at(Pos::new(Line(0), Column(0))).len();
+        assert_eq!(marks, 64);
+        // Nothing spilled into the next cell and the cursor stayed put.
+        assert_eq!(cw.grid.cursor.pos.col, Column(1));
+        assert_eq!(cw.grid[Line(0)][Column(1)].c(), '\0');
+        // Marks live on the row, not in the extras table.
+        assert!(cw.grid[Line(0)][Column(0)].extras_id().is_none());
+    }
+
+    /// A width-bearing continuation that the capped cell drops must not
+    /// widen the cell either (mode 2027).
+    #[test]
+    fn capped_cell_is_not_widened_by_dropped_modifier() {
+        let mut cw = new_term(10, 2);
+        cw.mode.insert(Mode::GRAPHEME_CLUSTER);
         cw.input('e');
-        cw.input('\u{301}');
-        let a = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
-        let b = cw.grid[Line(0)][Column(1)].extras_id().unwrap();
-        assert_eq!(a, b);
-        // Different content gets its own slot.
-        cw.input('e');
-        cw.input('\u{302}');
-        let c = cw.grid[Line(0)][Column(2)].extras_id().unwrap();
-        assert_ne!(a, c);
+        for _ in 0..64 {
+            cw.input('\u{301}');
+        }
+        cw.input('\u{1F3FB}');
+        assert_eq!(cw.grid[Line(0)][Column(0)].wide(), Wide::Narrow);
+        assert_eq!(cw.grid.cursor.pos.col, Column(1));
+        assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(0))).len(), 64);
     }
 
     /// A combining mark typed inside an OSC 8 hyperlink must attach to
@@ -9196,15 +13533,14 @@ mod tests {
         // The marked cell carries mark + hyperlink.
         let a_id = cw.grid[Line(0)][Column(0)].extras_id().unwrap();
         let a = cw.grid.extras_table.get(a_id).unwrap();
-        assert_eq!(a.zerowidth, vec!['\u{301}']);
+        assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(0))), &['\u{301}']);
         assert_eq!(a.hyperlink.as_ref(), Some(&link));
 
-        // Its neighbor keeps the pristine hyperlink-only slot.
+        // Its neighbor keeps the hyperlink and no mark.
         let b_id = cw.grid[Line(0)][Column(1)].extras_id().unwrap();
         let b = cw.grid.extras_table.get(b_id).unwrap();
-        assert!(b.zerowidth.is_empty());
+        assert!(cw.grid.marks_at(Pos::new(Line(0), Column(1))).is_empty());
         assert_eq!(b.hyperlink.as_ref(), Some(&link));
-        assert_ne!(a_id, b_id);
     }
 
     /// The interning lookup must be purged when slots are swept, or a
@@ -9213,14 +13549,14 @@ mod tests {
     fn reclaim_purges_interning_lookup() {
         use crate::performer::handler::Handler;
         let mut cw = new_term(10, 2);
+        let content = crate::crosswords::square::Extras {
+            glyph: Some(7),
+            ..Default::default()
+        };
+        let id = cw.grid.alloc_extras(content.clone());
         cw.input('e');
-        cw.input('\u{301}');
-        let content = cw
-            .grid
-            .extras_table
-            .get(cw.grid[Line(0)][Column(0)].extras_id().unwrap())
-            .unwrap()
-            .clone();
+        cw.grid[Line(0)][Column(0)].set_extras_id(Some(id));
+        cw.grid[Line(0)].has_extras = true;
         // Drop the only reference and sweep.
         cw.clear_screen(ClearMode::All);
         cw.grid.reclaim_extras();
@@ -9488,7 +13824,6 @@ mod tests {
         // Each cell of the placement carries U+10EEEE + the right fg
         // RGB + the right two diacritics (zerowidth). The third
         // diacritic encodes image_id_high.
-        let extras = cw.grid.extras_table.clone();
         let _ = columns;
         for (row, &row_diac) in DIACRITICS.iter().enumerate().take(rows as usize) {
             for (col, &col_diac) in DIACRITICS.iter().enumerate().take(cols as usize) {
@@ -9508,11 +13843,7 @@ mod tests {
                     }
                     other => panic!("expected RGB fg at ({row},{col}), got {other:?}"),
                 }
-                let zw = sq
-                    .extras_id()
-                    .and_then(|id| extras.get(id))
-                    .map(|e| e.zerowidth.as_slice())
-                    .unwrap_or(&[]);
+                let zw = cw.grid.marks_at(Pos::new(Line(row as i32), Column(col)));
                 assert_eq!(
                     zw.len(),
                     3,
@@ -9532,7 +13863,7 @@ mod tests {
         // have it set; other rows must not.
         for row in 0..(rows as i32) {
             assert!(
-                cw.grid[Line(row)].kitty_virtual_placeholder,
+                cw.grid[Line(row)].kitty_virtual_placeholder(),
                 "row {row} should have kitty_virtual_placeholder = true",
             );
         }
@@ -9540,7 +13871,7 @@ mod tests {
         let past = rows as i32;
         if past < cw.grid.screen_lines() as i32 {
             assert!(
-                !cw.grid[Line(past)].kitty_virtual_placeholder,
+                !cw.grid[Line(past)].kitty_virtual_placeholder(),
                 "row {past} (no placeholders) must not have the flag set",
             );
         }
@@ -9610,15 +13941,10 @@ mod tests {
         );
 
         // Placeholder cells landed with both diacritics.
-        let extras = cw.grid.extras_table.clone();
         for row in 0..rows {
             let sq = cw.grid[Line(row as i32)][Column(0)];
             assert_eq!(sq.c(), PLACEHOLDER);
-            let zw = sq
-                .extras_id()
-                .and_then(|id| extras.get(id))
-                .map(|e| e.zerowidth.as_slice())
-                .unwrap_or(&[]);
+            let zw = cw.grid.marks_at(Pos::new(Line(row as i32), Column(0)));
             assert_eq!(zw, &[DIACRITICS[row], DIACRITICS[0]]);
         }
 
@@ -10529,5 +14855,497 @@ mod tests {
         events.borrow_mut().clear();
         parser.advance(&mut term, b"\x1b[?9h\x1b[?9$p");
         assert_eq!(replies(&events), vec!["\x1b[?9;1$y".to_string()]);
+    }
+
+    // Full damage from the parser rides the one wakeup the PTY thread
+    // sends per burst; it does not send a render event of its own. A
+    // viewport scroll from the UI thread does, since no burst follows.
+    #[test]
+    fn parser_damage_sends_no_render_event_but_a_viewport_scroll_does() {
+        let (mut cw, events) = make_crosswords_with_events(5);
+        let renders = |events: &std::rc::Rc<std::cell::RefCell<Vec<RioEvent>>>| {
+            events
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e, RioEvent::RenderRoute(_)))
+                .count()
+        };
+        let mut parser = crate::performer::handler::Processor::default();
+        // Scroll the screen, clear it, swap to the alt screen and back.
+        let mut burst = Vec::new();
+        for i in 0..10 {
+            burst.extend_from_slice(format!("line {i}\r\n").as_bytes());
+        }
+        burst.extend_from_slice(b"\x1b[2J\x1b[?1049h\x1b[?1049l");
+        // As after the renderer's first frame: nothing is damaged yet.
+        cw.reset_damage();
+        parser.advance(&mut cw, &burst);
+        assert!(cw.is_fully_damaged());
+        assert_eq!(cw.peek_damage_event(), Some(TerminalDamage::Full));
+        assert_eq!(renders(&events), 0, "the burst's wakeup carries it");
+
+        cw.reset_damage();
+        cw.scroll_display(Scroll::Delta(1));
+        assert!(cw.is_fully_damaged());
+        assert_eq!(renders(&events), 1, "a UI scroll asks for its render");
+        cw.scroll_display(Scroll::Delta(0));
+        assert_eq!(renders(&events), 1, "an unmoved viewport asks nothing");
+    }
+
+    // A query only the owner answers fences the replies behind it until
+    // the owner's answer has passed: a DA sent right after the query,
+    // in the same write or in a later one, is answered after it.
+    #[test]
+    fn a_ui_answered_query_fences_replies_until_the_owner_answers() {
+        let (mut cw, events) = make_crosswords_with_events(4);
+        let sunk = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        cw.set_reply_sink(Some(ReplySink(Box::new({
+            let sunk = std::sync::Arc::clone(&sunk);
+            move |reply| sunk.lock().unwrap().push(reply)
+        }))));
+        let kinds = |events: &std::rc::Rc<std::cell::RefCell<Vec<RioEvent>>>| {
+            events
+                .borrow()
+                .iter()
+                .filter_map(|e| match e {
+                    RioEvent::ColorRequest(..) => Some("color"),
+                    RioEvent::TextAreaSizeRequest(..) => Some("size"),
+                    RioEvent::ClipboardLoad(..) => Some("clipboard"),
+                    RioEvent::GlyphProtocolQuery { .. } => Some("glyph"),
+                    RioEvent::GlyphProtocolGraphemeQuery { .. } => Some("grapheme"),
+                    RioEvent::PtyWrite(..) => Some("reply"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut parser = crate::performer::handler::Processor::default();
+        let mut queued = Vec::new();
+
+        // Background color query, then primary DA as the fence.
+        parser.advance(&mut cw, b"\x1b]11;?\x1b\\\x1b[c");
+        assert_eq!(kinds(&events), vec!["color", "reply"], "in the order asked");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty(), "nothing overtook the color answer");
+
+        // The fence arriving in a later write is covered too, and the
+        // owner's answer alone does not lift the fence: the replies
+        // routed through the owner are still its to pass back, and
+        // until it has, a reply made here would overtake them.
+        parser.advance(&mut cw, b"\x1b[c");
+        assert_eq!(kinds(&events).len(), 3, "still through the owner");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty());
+        cw.ui_query_answered();
+        parser.advance(&mut cw, b"\x1b[c");
+        assert_eq!(kinds(&events).len(), 4, "the owner still holds two");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty(), "nothing overtook the routed replies");
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+        parser.advance(&mut cw, b"\x1b[c");
+        assert_eq!(kinds(&events).len(), 4, "direct again");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued.len(), 1);
+
+        // Every query the owner answers raises the fence: the text
+        // area in pixels, the graphics geometry, the clipboard. The
+        // answer and the routed DA are two things to pass back.
+        for (query, kind) in [
+            (&b"\x1b[14t"[..], "size"),
+            (&b"\x1b[?2;1;0S"[..], "size"),
+            (&b"\x1b]52;c;?\x1b\\"[..], "clipboard"),
+        ] {
+            queued.clear();
+            let before = kinds(&events).len();
+            parser.advance(&mut cw, query);
+            parser.advance(&mut cw, b"\x1b[c");
+            assert_eq!(kinds(&events)[before..], [kind, "reply"], "{kind}");
+            queued.extend(sunk.lock().unwrap().drain(..));
+            assert!(queued.is_empty(), "{kind} fences the DA behind it");
+            cw.ui_query_answered();
+            cw.ui_query_answered();
+        }
+
+        // So does the glyph query, which only the owner can answer.
+        queued.clear();
+        let before = kinds(&events).len();
+        crate::performer::handler::Handler::glyph_query(&mut cw, 0x1F600);
+        parser.advance(&mut cw, b"\x1b[c");
+        assert_eq!(kinds(&events)[before..], ["glyph", "reply"]);
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty(), "the glyph query fences the DA behind it");
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+
+        // And the grapheme query, whose font half is the owner's.
+        queued.clear();
+        let before = kinds(&events).len();
+        crate::performer::handler::Handler::glyph_query_grapheme(
+            &mut cw,
+            vec!['\u{1F600}'],
+        );
+        parser.advance(&mut cw, b"\x1b[c");
+        assert_eq!(kinds(&events)[before..], ["grapheme", "reply"]);
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(
+            queued.is_empty(),
+            "the grapheme query fences the DA behind it"
+        );
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+
+        // Two outstanding queries need two answers.
+        queued.clear();
+        parser.advance(&mut cw, b"\x1b[14t");
+        parser.advance(&mut cw, b"\x1b[14t");
+        cw.ui_query_answered();
+        parser.advance(&mut cw, b"\x1b[c");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty(), "one answer of two does not lift it");
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+        parser.advance(&mut cw, b"\x1b[c");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued.len(), 1);
+
+        // A direct reply before the query stays direct, and the fence
+        // spans every parse behind it until the answer.
+        queued.clear();
+        let before = kinds(&events).len();
+        parser.advance(&mut cw, b"\x1b[c\x1b]11;?\x1b\\");
+        parser.advance(&mut cw, b"\x1b[6n");
+        assert_eq!(kinds(&events)[before..], ["color", "reply"]);
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued.len(), 1, "the DA before the query is direct");
+        assert!(queued[0].ends_with("c"));
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+    }
+
+    // With the palette known, a color query is answered here: the
+    // program's override, else the configured color; the cursor color
+    // only when set. Without a palette it is the owner's to answer.
+    #[test]
+    fn color_queries_are_answered_here_when_the_palette_is_known() {
+        use crate::config::colors::term::List;
+        use crate::config::colors::Colors;
+        let (mut cw, events) = make_crosswords_with_events(6);
+        let sunk = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        cw.set_reply_sink(Some(ReplySink(Box::new({
+            let sunk = std::sync::Arc::clone(&sunk);
+            move |reply| sunk.lock().unwrap().push(reply)
+        }))));
+        let color_requests = |events: &std::rc::Rc<std::cell::RefCell<Vec<RioEvent>>>| {
+            events
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e, RioEvent::ColorRequest(..)))
+                .count()
+        };
+        let mut parser = crate::performer::handler::Processor::default();
+
+        // No palette: the owner answers, and the burst is fenced. The
+        // owner passes back the answer and the DA routed through it.
+        parser.advance(&mut cw, b"\x1b]11;?\x1b\\\x1b[c");
+        assert_eq!(color_requests(&events), 1);
+        let mut queued = Vec::new();
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty());
+        cw.ui_query_answered();
+        cw.ui_query_answered();
+
+        let mut colors = Colors::default();
+        colors.background.0 = crate::config::colors::ColorRgb {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33,
+        }
+        .to_arr();
+        cw.set_default_colors(List::from(&colors));
+        parser.advance(&mut cw, b"\x1b]11;?\x1b\\\x1b]4;1;?\x1b\\\x1b[c");
+        assert_eq!(color_requests(&events), 1, "no more events");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued.len(), 3, "background, palette entry 1, DA, in order");
+        assert_eq!(queued[0], "\x1b]11;rgb:1111/2222/3333\x1b\\");
+        assert!(queued[1].starts_with("\x1b]4;1;rgb:"));
+        assert!(queued[2].ends_with("c"));
+
+        // The program's own override wins over the palette.
+        queued.clear();
+        parser.advance(&mut cw, b"\x1b]11;#445566\x1b\\\x1b]11;?\x1b\\");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued, vec!["\x1b]11;rgb:4444/5555/6666\x1b\\"]);
+
+        // The cursor color is reported only once the program set it.
+        queued.clear();
+        parser.advance(&mut cw, b"\x1b]12;?\x1b\\");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert!(queued.is_empty(), "unset cursor color: no answer");
+        assert_eq!(color_requests(&events), 1, "and no event either");
+        parser.advance(&mut cw, b"\x1b]12;#ff0000\x1b\\\x1b]12;?\x1b\\");
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued, vec!["\x1b]12;rgb:ffff/0000/0000\x1b\\"]);
+    }
+
+    // Parser replies reach the owner of the terminal as events unless
+    // a sink to the PTY is installed; then they go down the sink and
+    // no event is sent.
+    #[test]
+    fn replies_are_events_unless_routed_through_the_pty() {
+        let (mut cw, events) = make_crosswords_with_events(3);
+        cw.identify_terminal(None);
+        let replies = |events: &std::rc::Rc<std::cell::RefCell<Vec<RioEvent>>>| {
+            events
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e, RioEvent::PtyWrite(..)))
+                .count()
+        };
+        assert_eq!(replies(&events), 1);
+
+        let sunk = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        cw.set_reply_sink(Some(ReplySink(Box::new({
+            let sunk = std::sync::Arc::clone(&sunk);
+            move |reply| sunk.lock().unwrap().push(reply)
+        }))));
+        cw.identify_terminal(None);
+        cw.report_version();
+        assert_eq!(replies(&events), 1, "no event once routed");
+        let mut queued = Vec::new();
+        queued.extend(sunk.lock().unwrap().drain(..));
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0], "\x1b[?62;4;6;22;52c");
+        assert!(queued[1].starts_with("\x1bP>|Rio "));
+        let mut again = Vec::new();
+        again.extend(sunk.lock().unwrap().drain(..));
+        assert!(again.is_empty(), "the sink holds nothing more");
+
+        cw.set_reply_sink(None);
+        cw.identify_terminal(None);
+        assert_eq!(replies(&events), 2, "events again once unrouted");
+    }
+
+    // The bulk codepoint path under mode 2027. Every sample is written
+    // three ways, through the scalar `input`, through `input_codepoints`
+    // in one call, and through the parser in byte chunks of several
+    // sizes, and the grids must agree cell for cell: text, width, the
+    // marks attached to each cell, the cursor, and the wrap state.
+    mod bulk_codepoints_under_clustering {
+        use super::*;
+
+        const COLS: usize = 12;
+        const LINES: usize = 4;
+
+        fn term(clustering: bool, line_wrap: bool) -> Crosswords<VoidListener> {
+            let mut cw = Crosswords::new(
+                CrosswordsSize::new(COLS, LINES),
+                CursorShape::Block,
+                VoidListener {},
+                crate::event::WindowId::from(0),
+                0,
+                20,
+            );
+            cw.set_grapheme_clustering(clustering);
+            cw.mode.set(Mode::LINE_WRAP, line_wrap);
+            cw
+        }
+
+        /// Everything about a grid that printing can change.
+        fn picture(cw: &Crosswords<VoidListener>) -> Vec<String> {
+            let mut out = Vec::new();
+            for line in -(cw.history_size() as i32)..LINES as i32 {
+                let mut row_text = String::new();
+                for col in 0..COLS {
+                    let cell = cw.grid[Line(line)][Column(col)];
+                    let marks: String = cw
+                        .grid
+                        .marks_at(Pos::new(Line(line), Column(col)))
+                        .iter()
+                        .collect();
+                    row_text.push_str(&format!(
+                        "[{}{}:{:?}:{:?}]",
+                        cell.c().escape_unicode(),
+                        marks.escape_unicode(),
+                        cell.wide(),
+                        cell.cell_flags()
+                    ));
+                }
+                row_text.push_str(&format!(
+                    " wrap={}",
+                    cw.grid[Line(line)].last().is_some_and(|c| c.wrapline())
+                ));
+                out.push(row_text);
+            }
+            out.push(format!(
+                "cursor={:?} should_wrap={} history={}",
+                cw.grid.cursor.pos,
+                cw.grid.cursor.should_wrap,
+                cw.history_size()
+            ));
+            out
+        }
+
+        /// The samples, each a sequence of separate print calls, so a
+        /// call can start with a continuation of the cell before the
+        /// cursor.
+        fn samples() -> Vec<Vec<&'static str>> {
+            vec![
+                vec!["déjà vu à côté de l'hôtel, señor Núñez"],
+                vec!["Съешь же ещё этих мягких булок"],
+                vec!["日本語のテキスト中文字符한국어"],
+                vec!["\u{1100}\u{1161}\u{11A8}\u{1100}\u{1161}"],
+                vec!["नमस्ते क्षि"],
+                vec!["สวัสดีครับ"],
+                vec!["\u{1F44D}\u{1F3FD} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"],
+                vec!["\u{1F1E7}\u{1F1F7}\u{1F1EF}\u{1F1F5}\u{1F1E7}"],
+                vec!["\u{2764}\u{FE0F} \u{263A}\u{FE0E} \u{1F600}\u{1F601}\u{1F602}"],
+                vec!["e\u{301}a\u{308}o\u{302}"],
+                vec!["a\u{93E}b\u{93F}c"],
+                vec!["abc日本def\u{1F389}xyz"],
+                vec!["ab\u{10EEEE}cd\u{10EEEE}"],
+                vec!["\u{1F1E7}", "\u{1F1F7}"],
+                vec!["\u{1F468}", "\u{200D}\u{1F469}", "\u{200D}\u{1F467}"],
+                vec!["e", "\u{301}\u{308}", "x"],
+                vec!["日本語日本語", "のテ"],
+                vec!["\u{1F600}", "\u{1F3FD}\u{1F600}"],
+                vec!["\u{600}\u{660}\u{661}"],
+                vec!["x\u{200D}y\u{200D}z"],
+                vec!["ab\u{FE0F}cd\u{FE0E}"],
+                vec!["\u{D4E}\u{D15} a\u{D4E}b \u{D4E}\u{D4E}\u{D15}"],
+                vec!["\u{A9}\u{1F3FD} \u{AE}\u{FE0F} \u{A9}x"],
+                vec!["\u{915}\u{94D}\u{937} \u{928}\u{94D}\u{924}\u{947}"],
+                vec!["\u{D4E}\u{416}\u{417} \u{D4E}\u{65E5} \u{D4E}\u{10EEEE}x"],
+                vec!["aaaaaaaaaa\u{1100}", "\u{65E5}\u{1100}"],
+                vec![
+                    "abcdefghijЖklmnopqrstuvwxyzЗ",
+                    "éééééééé日ééééééé\u{AD}\u{A0}ÿ",
+                ],
+                vec!["\u{A9}\u{1F3FD}abcdefghij\u{AE}\u{FE0F}k"],
+                vec!["aaaaaaaaaa\u{1F1E7}", "\u{65E5}\u{1F1E7}\u{1F1E7}"],
+                vec!["aaaaaaaaa\u{1F468}\u{200D}", "\u{65E5}\u{1F469}"],
+            ]
+        }
+
+        fn run(clustering: bool, line_wrap: bool) {
+            for sample in samples() {
+                let mut scalar = term(clustering, line_wrap);
+                for call in &sample {
+                    for c in call.chars() {
+                        scalar.input(c);
+                    }
+                }
+                let want = picture(&scalar);
+
+                let mut bulk = term(clustering, line_wrap);
+                for call in &sample {
+                    let cps: Vec<u32> = call.chars().map(|c| c as u32).collect();
+                    bulk.input_codepoints(&cps);
+                }
+                assert_eq!(
+                    picture(&bulk),
+                    want,
+                    "bulk differs from scalar for {sample:?} (clustering={clustering}, line_wrap={line_wrap})"
+                );
+
+                for chunk in [1usize, 2, 3, 5, 7, 64] {
+                    let mut parsed = term(clustering, line_wrap);
+                    let mut parser = crate::performer::handler::Processor::default();
+                    for call in &sample {
+                        for bytes in call.as_bytes().chunks(chunk) {
+                            parser.advance(&mut parsed, bytes);
+                        }
+                    }
+                    assert_eq!(
+                        picture(&parsed),
+                        want,
+                        "parser in {chunk} byte chunks differs from scalar for {sample:?} (clustering={clustering}, line_wrap={line_wrap})"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn bulk_and_scalar_agree_with_clustering_on() {
+            run(true, true);
+        }
+
+        // The range the narrow scanner skips without a lookup is exactly
+        // the codepoints below U+0100 with width one.
+        #[test]
+        fn latin_printable_is_exactly_width_one_below_0x100() {
+            let table = crate::codepoint_width::width_table();
+            for cp in 0u32..=0xFF {
+                assert_eq!(
+                    is_latin_printable(cp),
+                    crate::codepoint_width::width_in(table, cp) == Some(1),
+                    "U+{cp:04X}"
+                );
+            }
+            assert!(!is_latin_printable(0x100));
+            assert!(!is_latin_printable(u32::MAX));
+        }
+
+        #[test]
+        fn bulk_and_scalar_agree_with_clustering_off() {
+            run(false, true);
+        }
+
+        // With auto-wrap off a wide codepoint at the last column is
+        // dropped; the next codepoint is still judged against the real
+        // last cell, in both paths.
+        #[test]
+        fn bulk_and_scalar_agree_without_auto_wrap() {
+            run(true, false);
+            run(false, false);
+        }
+
+        // A run of plain non-ASCII codepoints with clustering on: one
+        // cell per codepoint, cursor after the last.
+        #[test]
+        fn a_non_ascii_run_lands_one_cell_per_codepoint() {
+            let mut cw = term(true, true);
+            let cps: Vec<u32> = "Съешь же".chars().map(|c| c as u32).collect();
+            cw.input_codepoints(&cps);
+            let cell = cw.grid[Line(0)][Column(0)];
+            assert_eq!(cell.c(), 'С');
+            assert_eq!(cw.grid[Line(0)][Column(7)].c(), 'е');
+            assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(cps.len())));
+        }
+
+        // A run whose first codepoint continues the cell before the
+        // cursor joins it, and the rest of the run is written fresh.
+        #[test]
+        fn a_run_starting_with_a_continuation_joins_the_previous_cell() {
+            let mut cw = term(true, true);
+            cw.input_codepoints(&['\u{1F1E7}' as u32]);
+            cw.input_codepoints(&['\u{1F1F7}' as u32, 'o' as u32, 'k' as u32]);
+            let flag = cw.grid[Line(0)][Column(0)];
+            assert_eq!(flag.c(), '\u{1F1E7}');
+            assert_eq!(
+                cw.grid.marks_at(Pos::new(Line(0), Column(0))),
+                &['\u{1F1F7}']
+            );
+            assert_eq!(flag.wide(), crate::crosswords::square::Wide::Wide);
+            assert_eq!(cw.grid[Line(0)][Column(2)].c(), 'o');
+            assert_eq!(cw.grid[Line(0)][Column(3)].c(), 'k');
+            assert_eq!(cw.grid.cursor.pos, Pos::new(Line(0), Column(4)));
+        }
+
+        // Inside a run, a spacing mark after a Latin letter would join it
+        // and widen the cell, so the run ends before the mark and the
+        // scalar path does the join.
+        #[test]
+        fn a_spacing_mark_inside_a_run_ends_it_and_joins() {
+            let mut cw = term(true, true);
+            let cps: Vec<u32> = "ab\u{93E}cd".chars().map(|c| c as u32).collect();
+            cw.input_codepoints(&cps);
+            let b = cw.grid[Line(0)][Column(1)];
+            assert_eq!(b.c(), 'b');
+            assert_eq!(b.wide(), crate::crosswords::square::Wide::Wide);
+            assert_eq!(cw.grid.marks_at(Pos::new(Line(0), Column(1))), &['\u{93E}']);
+            assert_eq!(cw.grid[Line(0)][Column(3)].c(), 'c');
+            assert_eq!(cw.grid[Line(0)][Column(4)].c(), 'd');
+        }
     }
 }

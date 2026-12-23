@@ -1,5 +1,6 @@
 pub mod bell;
 pub mod bindings;
+pub mod command_finished;
 // `colors` and `ConfigError` moved to the `rio-vt` core crate; re-export
 // so `rio_backend::config::{colors, ConfigError}` keep resolving.
 pub use rio_vt::config::{colors, ConfigError};
@@ -18,6 +19,7 @@ pub mod window;
 use crate::ansi::CursorShape;
 use crate::config::bell::Bell;
 use crate::config::bindings::Bindings;
+use crate::config::command_finished::NotifyOnCommandFinish;
 use crate::config::defaults::*;
 use crate::config::hints::Hints;
 use crate::config::keyboard::Keyboard;
@@ -28,6 +30,7 @@ use crate::config::renderer::Renderer;
 use crate::config::title::Title;
 use crate::config::window::Window;
 use colors::Colors;
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
@@ -35,7 +38,6 @@ use std::{default::Default, fs::File};
 #[cfg(feature = "renderer")]
 use sugarloaf::font::fonts::SugarloafFonts;
 use theme::{AdaptiveColors, AdaptiveTheme, AppearanceTheme, Theme};
-use tracing::warn;
 
 /// `program` of `None` means no program was configured, so the user's default
 /// shell is used (and, on macOS, started as a login shell).
@@ -63,8 +65,63 @@ where
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
 pub struct Scroll {
+    #[serde(
+        default = "default_scroll_multiplier",
+        deserialize_with = "deserialize_scroll_multiplier"
+    )]
     pub multiplier: f64,
+    #[serde(
+        default = "default_scroll_divider",
+        deserialize_with = "deserialize_scroll_divider"
+    )]
     pub divider: f64,
+}
+
+fn default_scroll_multiplier() -> f64 {
+    Scroll::default().multiplier
+}
+
+fn default_scroll_divider() -> f64 {
+    Scroll::default().divider
+}
+
+/// Scroll input is scaled by `multiplier / divider`. Both are clamped to
+/// [0.01, 10000] so the ratio stays positive and finite; NaN falls back to
+/// the default.
+fn sanitize_scroll_factor(name: &str, value: f64, default: f64) -> f64 {
+    let sanitized = if value.is_nan() {
+        default
+    } else {
+        value.clamp(0.01, 10_000.0)
+    };
+    if sanitized != value {
+        warn!("scroll.{name} = {value} is out of range, using {sanitized}");
+    }
+    sanitized
+}
+
+fn deserialize_scroll_multiplier<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let multiplier = f64::deserialize(deserializer)?;
+    Ok(sanitize_scroll_factor(
+        "multiplier",
+        multiplier,
+        default_scroll_multiplier(),
+    ))
+}
+
+fn deserialize_scroll_divider<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let divider = f64::deserialize(deserializer)?;
+    Ok(sanitize_scroll_factor(
+        "divider",
+        divider,
+        default_scroll_divider(),
+    ))
 }
 
 impl Default for Scroll {
@@ -163,6 +220,20 @@ pub struct Config {
     pub ignore_selection_fg_color: bool,
     #[serde(default = "default_bool_true", rename = "confirm-before-quit")]
     pub confirm_before_quit: bool,
+    /// Ask before pasting text that could run commands: a line break when
+    /// the program didn't ask for bracketed paste (each line would run),
+    /// or the end of a bracketed paste, which pasted text has no reason
+    /// to hold.
+    #[serde(default = "default_bool_true", rename = "paste-protection")]
+    pub paste_protection: bool,
+    /// Trust line breaks in a bracketed paste: the program gets the text
+    /// as one paste and decides what to do with it. A bracket end is still
+    /// asked about. With this off, any line break is.
+    #[serde(default = "default_bool_true", rename = "paste-bracketed-safe")]
+    pub paste_bracketed_safe: bool,
+    /// Keep a pane open after its command exits, until a key is pressed.
+    #[serde(default = "bool::default")]
+    pub hold: bool,
     /// Unicode grapheme clusters as the unit of cell layout (presets
     /// DEC private mode 2027). A
     /// program's DECSET/DECRST still wins at runtime.
@@ -184,6 +255,11 @@ pub struct Config {
     pub hints: Hints,
     #[serde(default = "Bell::default")]
     pub bell: Bell,
+    #[serde(
+        default = "NotifyOnCommandFinish::default",
+        rename = "notify-on-command-finish"
+    )]
+    pub notify_on_command_finish: NotifyOnCommandFinish,
     #[serde(default = "default_bool_true", rename = "enable-scroll-bar")]
     pub enable_scroll_bar: bool,
     #[serde(
@@ -199,8 +275,13 @@ pub struct Config {
 pub struct CursorConfig {
     #[serde(default = "default_cursor")]
     pub shape: CursorShape,
-    #[serde(default = "bool::default")]
-    pub blinking: bool,
+    /// Whether the cursor blinks by default. Unset, it is steady, and
+    /// programs may make it blink (DECSCUSR and mode 12). Set, it is the
+    /// default, and mode 12 is ignored so a legacy program can't override
+    /// it for good; DECSCUSR still sets a style, and `CSI 0 SP q`
+    /// restores this.
+    #[serde(default)]
+    pub blinking: Option<bool>,
     #[serde(default = "default_cursor_interval", rename = "blinking-interval")]
     pub blinking_interval: u64,
 }
@@ -254,7 +335,7 @@ pub fn config_file_content() -> String {
 pub fn create_config_file(path: Option<PathBuf>) {
     let default_file_path = path.clone().unwrap_or(config_file_path());
     if default_file_path.exists() {
-        tracing::info!(
+        log::info!(
             "configuration file already exists at {}",
             default_file_path.display()
         );
@@ -265,32 +346,27 @@ pub fn create_config_file(path: Option<PathBuf>) {
         let default_dir_path = config_dir_path();
         match std::fs::create_dir_all(&default_dir_path) {
             Ok(_) => {
-                tracing::info!(
-                    "configuration path created {}",
-                    default_dir_path.display()
-                );
+                log::info!("configuration path created {}", default_dir_path.display());
             }
             Err(err_message) => {
-                tracing::error!("could not create config directory: {err_message}");
+                log::error!("could not create config directory: {err_message}");
             }
         }
     }
 
     match File::create(&default_file_path) {
         Err(err_message) => {
-            tracing::error!(
+            log::error!(
                 "could not create config file {}: {err_message}",
                 default_file_path.display()
             )
         }
         Ok(mut created_file) => {
-            tracing::info!("configuration file created {}", default_file_path.display());
+            log::info!("configuration file created {}", default_file_path.display());
 
             if let Err(err_message) = writeln!(created_file, "{}", config_file_content())
             {
-                tracing::error!(
-                    "could not update config file with defaults: {err_message}"
-                )
+                log::error!("could not update config file with defaults: {err_message}")
             }
         }
     }
@@ -688,12 +764,16 @@ impl Default for Config {
             working_dir: default_working_dir(),
             ignore_selection_fg_color: false,
             confirm_before_quit: true,
+            paste_protection: true,
+            paste_bracketed_safe: true,
+            hold: false,
             grapheme_clustering: true,
             copy_on_select: false,
             hide_cursor_when_typing: false,
             draw_bold_text_with_light_colors: false,
             hints: Hints::default(),
             bell: Bell::default(),
+            notify_on_command_finish: NotifyOnCommandFinish::default(),
             enable_scroll_bar: true,
             scrollback_history_limit: default_scrollback_history_limit(),
             effects: effects::Effects::default(),
@@ -705,7 +785,7 @@ impl Default for CursorConfig {
     fn default() -> Self {
         Self {
             shape: default_cursor(),
-            blinking: false,
+            blinking: None,
             blinking_interval: default_cursor_interval(),
         }
     }
@@ -821,6 +901,41 @@ mod tests {
         assert_eq!(result.colors.foreground, colors::defaults::foreground());
         assert_eq!(result.colors.tabs_active, None);
         assert_eq!(result.colors.cursor, colors::defaults::cursor());
+    }
+
+    #[test]
+    fn test_notify_on_command_finish_section() {
+        use crate::config::command_finished::{NotifyOnCommandFinish, NotifyWhen};
+
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            config.notify_on_command_finish,
+            NotifyOnCommandFinish {
+                when: NotifyWhen::Never,
+                bell: true,
+                notify: false,
+                after: 5000,
+            }
+        );
+
+        let config: Config = toml::from_str(
+            r#"
+            [notify-on-command-finish]
+            when = "unfocused"
+            notify = true
+            after = 250
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.notify_on_command_finish,
+            NotifyOnCommandFinish {
+                when: NotifyWhen::Unfocused,
+                bell: true,
+                notify: true,
+                after: 250,
+            }
+        );
     }
 
     #[test]
@@ -990,10 +1105,16 @@ mod tests {
 
             [fonts]
             size = 14.0
+            cursor-shaping-break = false
         "#,
         );
 
         assert_eq!(result.fonts.size, 14.0);
+        assert!(!result.fonts.cursor_shaping_break);
+        assert!(
+            Config::default().fonts.cursor_shaping_break,
+            "the break at the cursor is on unless turned off"
+        );
         assert_eq!(result.line_height, 2.0);
         assert_eq!(result.margin.top, 0.0);
         assert_eq!(result.margin.bottom, 0.0);
@@ -1182,6 +1303,31 @@ mod tests {
         );
     }
 
+    // `cursor.blinking` unset is a steady cursor programs may make blink;
+    // set, it is the user's choice.
+    #[test]
+    fn cursor_blinking_is_unset_unless_configured() {
+        assert_eq!(Config::default().cursor.blinking, None);
+        let unset: Config = toml::from_str("[cursor]\nshape = 'beam'\n").unwrap();
+        assert_eq!(unset.cursor.blinking, None);
+        let steady: Config = toml::from_str("[cursor]\nblinking = false\n").unwrap();
+        assert_eq!(steady.cursor.blinking, Some(false));
+        let blinking: Config = toml::from_str("[cursor]\nblinking = true\n").unwrap();
+        assert_eq!(blinking.cursor.blinking, Some(true));
+    }
+
+    #[test]
+    fn paste_protection_is_on_unless_turned_off() {
+        let config = Config::default();
+        assert!(config.paste_protection);
+        assert!(config.paste_bracketed_safe);
+        let off: Config =
+            toml::from_str("paste-protection = false\npaste-bracketed-safe = false\n")
+                .unwrap();
+        assert!(!off.paste_protection);
+        assert!(!off.paste_bracketed_safe);
+    }
+
     #[test]
     fn test_use_fork() {
         let result = create_temporary_config(
@@ -1314,6 +1460,48 @@ mod tests {
         );
 
         assert_eq!(result.window.colorspace, window::Colorspace::DisplayP3);
+    }
+
+    fn scroll_config(prefix: &str, scroll: &str) -> Scroll {
+        create_temporary_config(prefix, &format!("[scroll]\n{scroll}")).scroll
+    }
+
+    #[test]
+    fn test_scroll_values_are_kept_when_valid() {
+        let scroll = scroll_config("scroll-valid", "multiplier = 5.0\ndivider = 2.0");
+        assert_eq!((scroll.multiplier, scroll.divider), (5.0, 2.0));
+    }
+
+    #[test]
+    fn test_scroll_values_are_clamped() {
+        let scroll = scroll_config("scroll-zero", "multiplier = 0.0\ndivider = 0.0");
+        assert_eq!((scroll.multiplier, scroll.divider), (0.01, 0.01));
+
+        let scroll =
+            scroll_config("scroll-negative", "multiplier = -3.0\ndivider = -1.0");
+        assert_eq!((scroll.multiplier, scroll.divider), (0.01, 0.01));
+
+        let scroll =
+            scroll_config("scroll-extreme", "multiplier = 1e300\ndivider = 1e-320");
+        assert_eq!((scroll.multiplier, scroll.divider), (10_000.0, 0.01));
+
+        let scroll = scroll_config("scroll-inf", "multiplier = inf\ndivider = -inf");
+        assert_eq!((scroll.multiplier, scroll.divider), (10_000.0, 0.01));
+    }
+
+    #[test]
+    fn test_scroll_nan_falls_back_to_default() {
+        let scroll = scroll_config("scroll-nan", "multiplier = nan\ndivider = nan");
+        assert_eq!(scroll, Scroll::default());
+    }
+
+    #[test]
+    fn test_scroll_partial_table_keeps_other_default() {
+        let scroll = scroll_config("scroll-partial-divider", "divider = 2.0");
+        assert_eq!((scroll.multiplier, scroll.divider), (3.0, 2.0));
+
+        let scroll = scroll_config("scroll-partial-multiplier", "multiplier = 5.0");
+        assert_eq!((scroll.multiplier, scroll.divider), (5.0, 1.0));
     }
 
     #[test]

@@ -222,20 +222,26 @@ impl HintState {
             }
 
             // Extract text from the line
-            let line_text = self.extract_line_text(term, line);
+            let (line_text, char_cols) = self.extract_line_text(term, line);
 
             // Find all matches in this line. Onig yields (byte_start, byte_end);
             for (start, end) in regex.find_iter(&line_text) {
-                let start_col = Column(line_text[..start].chars().count());
+                let first = line_text[..start].chars().count();
+                let Some(&start_col) = char_cols.get(first) else {
+                    continue;
+                };
                 let mut match_text = line_text[start..end].to_string();
 
                 // Apply post-processing if enabled
                 if hint.post_processing {
-                    match_text = post_process_hyperlink_uri(&match_text);
+                    match_text.truncate(trim_match_tail(&match_text));
+                    if match_text.is_empty() {
+                        continue;
+                    }
                 }
 
-                let end_col =
-                    Column(start_col.0 + match_text.chars().count().saturating_sub(1));
+                let last = first + match_text.chars().count().saturating_sub(1);
+                let end_col = char_cols[last.min(char_cols.len() - 1)];
 
                 let hint_match = HintMatch {
                     text: match_text,
@@ -258,7 +264,7 @@ impl HintState {
         //
         // Spans are found by comparing the hyperlink itself, not the
         // cell's `extras_id`: extras slots are interned by content, so
-        // a cell that also carries combining marks holds a different
+        // a cell that also carries a glyph binding holds a different
         // slot than its neighbors while belonging to the same link.
         // `Hyperlink` is an `Arc` around (id, uri); the comparison is
         // content equality, matching the OSC 8 `id=` semantics.
@@ -293,19 +299,12 @@ impl HintState {
                     end_col += 1;
                 }
 
-                // Look up the URI once for the whole span.
-                if let Some(hyperlink) = term.cell_hyperlink(line, Column(start_col)) {
-                    let mut uri = hyperlink.uri().to_string();
-                    if hint.post_processing {
-                        uri = post_process_hyperlink_uri(&uri);
-                    }
-                    self.matches.push(HintMatch {
-                        text: uri,
-                        start: Pos::new(line, Column(start_col)),
-                        end: Pos::new(line, Column(end_col - 1)),
-                        hint: hint.clone(),
-                    });
-                }
+                self.matches.push(HintMatch {
+                    text: link.uri().to_string(),
+                    start: Pos::new(line, Column(start_col)),
+                    end: Pos::new(line, Column(end_col - 1)),
+                    hint: hint.clone(),
+                });
 
                 col = end_col;
             }
@@ -316,16 +315,25 @@ impl HintState {
         &self,
         term: &rio_backend::crosswords::Crosswords<T>,
         line: Line,
-    ) -> String {
+    ) -> (String, Vec<Column>) {
         let grid = &term.grid;
         let mut text = String::new();
+        let mut cols = Vec::with_capacity(grid.columns());
 
         for col in 0..grid.columns() {
             let cell = &grid[line][Column(col)];
             text.push(cell.c());
+            cols.push(Column(col));
+            if cell.has_grapheme() {
+                for &mark in grid[line].marks.get(col) {
+                    text.push(mark);
+                    cols.push(Column(col));
+                }
+            }
         }
 
-        text.trim_end().to_string()
+        text.truncate(text.trim_end().len());
+        (text, cols)
     }
 
     fn generate_labels(&mut self) {
@@ -687,7 +695,10 @@ pub fn resolve_path_for_opening(text: &str, cwd: Option<&Path>) -> Option<PathBu
     let absolute = if expanded.is_absolute() {
         expanded
     } else {
-        cwd?.join(expanded)
+        // Only a directory that is absolute here: OSC 7 and OSC 9;9 take a
+        // Windows path on every target, and joined to `C:\Users` on Unix a
+        // relative path would be looked up from rio's own directory.
+        cwd.filter(|cwd| cwd.is_absolute())?.join(expanded)
     };
 
     if absolute.exists() {
@@ -697,61 +708,52 @@ pub fn resolve_path_for_opening(text: &str, cwd: Option<&Path>) -> Option<PathBu
     }
 }
 
-/// Apply post-processing to hyperlink URIs (same as in screen/mod.rs)
-fn post_process_hyperlink_uri(uri: &str) -> String {
-    let chars: Vec<char> = uri.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-
-    let mut end_idx = chars.len() - 1;
-    let mut open_parents = 0;
-    let mut open_brackets = 0;
-
-    // First pass: handle uneven brackets/parentheses
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            '(' => open_parents += 1,
-            '[' => open_brackets += 1,
-            ')' => {
-                if open_parents == 0 {
-                    // Unmatched closing parenthesis, truncate here
-                    end_idx = i.saturating_sub(1);
-                    break;
-                } else {
-                    open_parents -= 1;
-                }
-            }
-            ']' => {
-                if open_brackets == 0 {
-                    // Unmatched closing bracket, truncate here
-                    end_idx = i.saturating_sub(1);
-                    break;
-                } else {
-                    open_brackets -= 1;
-                }
-            }
-            _ => (),
-        }
-    }
-
-    // Second pass: remove trailing delimiters
-    while end_idx > 0 {
-        match chars[end_idx] {
-            '.' | ',' | ':' | ';' | '?' | '!' | '(' | '[' | '\'' => {
-                end_idx = end_idx.saturating_sub(1);
-            }
-            _ => break,
-        }
-    }
-
-    chars.into_iter().take(end_idx + 1).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rio_backend::config::hints::{HintAction, HintInternalAction};
+
+    #[test]
+    fn regex_hints_keep_columns_after_marks() {
+        use rio_backend::performer::handler::Handler;
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(20, 1),
+            CursorShape::Block,
+            VoidListener {},
+            WindowId::from(0),
+            0,
+            0,
+        );
+        for c in "e\u{301}\u{302} \u{4E2D}\u{301} abc".chars() {
+            term.input(c);
+        }
+        let mut state = HintState::new("abc".to_string());
+        let hint = Rc::new(Hint {
+            regex: Some("[a-c]+|\u{4E2D}\u{301}".to_string()),
+            hyperlinks: false,
+            post_processing: false,
+            persist: false,
+            action: HintAction::Action {
+                action: HintInternalAction::Copy,
+            },
+            mouse: Default::default(),
+            binding: None,
+        });
+        let regex = onig::Regex::new(hint.regex.as_deref().unwrap()).unwrap();
+        state.find_regex_matches(&term, &regex, hint);
+        let found: Vec<_> = state
+            .matches
+            .iter()
+            .map(|m| (m.text.clone(), m.start.col.0, m.end.col.0))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("\u{4E2D}\u{301}".to_string(), 2, 2),
+                ("abc".to_string(), 5, 7),
+            ]
+        );
+    }
 
     #[test]
     fn test_label_generator() {
@@ -982,6 +984,16 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_path_ignores_a_cwd_that_isnt_absolute_here() {
+        // `Cargo.toml` is in the directory the test runs from, which a relative
+        // cwd (a Windows path on Unix, say) would have looked in.
+        assert!(std::path::Path::new("Cargo.toml").exists());
+        let cwd = Path::new("C:\\Users\\user");
+        assert!(resolve_path_for_opening("Cargo.toml", Some(cwd)).is_none());
+        assert!(resolve_path_for_opening("Cargo.toml", Some(Path::new("."))).is_none());
+    }
+
+    #[test]
     fn test_resolve_path_requires_cwd_for_relative() {
         // With no cwd and a relative path, we can't resolve; return None.
         assert!(resolve_path_for_opening("foo/bar.txt", None).is_none());
@@ -1174,5 +1186,49 @@ mod tests {
         assert_eq!(trim_match_tail("http://a.b/(c)"), "http://a.b/(c)".len());
         // Trailing prose delimiters are dropped.
         assert_eq!(trim_match_tail("http://a.b/c,."), "http://a.b/c".len());
+    }
+
+    #[test]
+    fn test_trim_match_tail_urls() {
+        fn trim_tail(s: &str) -> &str {
+            &s[..trim_match_tail(s)]
+        }
+
+        // Test removing trailing parenthesis
+        assert_eq!(trim_tail("https://example.com)"), "https://example.com");
+
+        // Test removing trailing comma
+        assert_eq!(trim_tail("https://example.com,"), "https://example.com");
+
+        // Test removing trailing period
+        assert_eq!(trim_tail("https://example.com."), "https://example.com");
+
+        // Test handling balanced parentheses (should keep them)
+        assert_eq!(
+            trim_tail("https://example.com/path(with)parens"),
+            "https://example.com/path(with)parens"
+        );
+
+        // Test handling unbalanced parentheses
+        assert_eq!(
+            trim_tail("https://example.com/path)"),
+            "https://example.com/path"
+        );
+
+        // Test handling multiple trailing delimiters
+        assert_eq!(trim_tail("https://example.com.'),"), "https://example.com");
+
+        // Test handling unbalanced brackets
+        assert_eq!(
+            trim_tail("https://example.com/path]"),
+            "https://example.com/path"
+        );
+
+        // Test balanced brackets (should keep them)
+        assert_eq!(
+            trim_tail("https://example.com/path[with]brackets"),
+            "https://example.com/path[with]brackets"
+        );
+        assert_eq!(trim_tail(")"), "");
     }
 }

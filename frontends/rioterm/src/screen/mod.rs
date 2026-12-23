@@ -15,7 +15,7 @@ use crate::bindings::{
     ViAction,
 };
 use crate::context;
-use crate::context::renderable::{Cursor, RenderableContent};
+use crate::context::renderable::RenderableContent;
 use crate::context::{next_rich_text_id, process_open_url, ContextManager};
 use crate::crosswords::{
     grid::{Dimensions, Scroll},
@@ -28,7 +28,6 @@ use crate::layout::ContextDimension;
 use crate::mouse::{calculate_mouse_position, Mouse};
 use crate::renderer::island::{self, TabStripLayout, ISLAND_HEIGHT};
 use crate::renderer::{utils::padding_top_from_config, Renderer};
-use crate::screen::hint::HintMatches;
 use crate::selection::{Selection, SelectionType};
 use core::fmt::Debug;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -36,7 +35,7 @@ use rio_backend::clipboard::Clipboard;
 use rio_backend::clipboard::ClipboardType;
 use rio_backend::config::layout::Margin;
 use rio_backend::config::renderer::Backend;
-use rio_backend::crosswords::pos::{Boundary, CursorState, Direction, Line};
+use rio_backend::crosswords::pos::{Boundary, Direction, Line};
 use rio_backend::crosswords::search::RegexSearch;
 use rio_backend::error::{RioError, RioErrorLevel, RioErrorType};
 use rio_backend::event::{ClickState, EventProxy, SearchState};
@@ -83,6 +82,10 @@ pub struct Screen<'screen> {
     /// be rebuilt when the composition moves or ends even when
     /// terminal damage reports nothing.
     last_preedit_row: Option<usize>,
+    /// The search match focused on the last frame, so the rows of the
+    /// one it moves away from and the one it moves to are marked for
+    /// the snapshot; the focus paints over rows without changing them.
+    last_focused_match: Option<rio_backend::crosswords::search::Match>,
     last_ime_cursor_pos: Option<(f32, f32, f32)>,
     hints_config: Vec<std::rc::Rc<rio_backend::config::hints::Hint>>,
     /// Hint regexes compiled on first use, keyed by pattern. Hover
@@ -98,7 +101,6 @@ pub struct Screen<'screen> {
     /// link is skippable, so text changing under a shown underline
     /// still refreshes it. Reset on wheel scroll and highlight clears.
     last_hint_probe: Option<(Pos, rio_window::keyboard::ModifiersState)>,
-    pub resize_state: Option<crate::layout::ResizeState>,
     #[cfg(target_os = "macos")]
     pub allow_manual_dragging: bool,
     last_chrome_press: Option<ChromePress>,
@@ -133,6 +135,22 @@ pub struct ScreenWindowProperties {
 #[inline]
 fn window_should_be_opaque(config: &rio_backend::config::Config) -> bool {
     config.window.opacity >= 1.0 && !config.window.blur.is_glass()
+}
+
+/// A warning for a `working-dir` shells can't start in (they start in the
+/// current directory instead), which would otherwise only reach the log.
+/// Not under Flatpak, where shells start on the host, which may see
+/// directories the sandbox can't.
+fn working_dir_error(config: &rio_backend::config::Config) -> Option<RioError> {
+    let dir = config.working_dir.as_deref()?;
+    if teletypewriter::in_flatpak() {
+        return None;
+    }
+    let why = teletypewriter::check_working_dir(dir).err()?;
+    Some(RioError {
+        level: RioErrorLevel::Warning,
+        report: RioErrorType::InvalidWorkingDirectory(why),
+    })
 }
 
 impl Screen<'_> {
@@ -264,6 +282,9 @@ impl Screen<'_> {
             keyboard: config.keyboard.clone(),
             scrollback_history_limit: config.scrollback_history_limit,
             grapheme_clustering: config.grapheme_clustering,
+            colors: rio_backend::config::colors::term::List::from(&config.colors),
+            cursor_shape: config.cursor.shape,
+            cursor_blinking: config.cursor.blinking,
         };
 
         let rich_text_id = next_rich_text_id();
@@ -294,17 +315,9 @@ impl Screen<'_> {
             margin,
         );
 
-        let cursor = Cursor {
-            content: config.cursor.shape.into(),
-            state: CursorState::new(config.cursor.shape.into()),
-        };
-
         let context_manager = context::ContextManager::start(
-            // config.cursor.blinking
-            (&cursor, config.cursor.blinking),
             event_proxy,
             window_id.into(),
-            0,
             rich_text_id,
             context_manager_config,
             context_dimension,
@@ -325,6 +338,9 @@ impl Screen<'_> {
         } else {
             sugarloaf.clear_background_image();
         }
+        if let Some(error) = working_dir_error(config) {
+            renderer.assistant.set_error(error);
+        }
 
         Ok(Screen {
             search_state: SearchState::default(),
@@ -342,13 +358,13 @@ impl Screen<'_> {
             context_manager,
             ime: crate::ime::Ime::new(),
             last_preedit_row: None,
+            last_focused_match: None,
             sugarloaf,
             mouse: Mouse::new(config.scroll.multiplier, config.scroll.divider),
             touchpurpose: TouchPurpose::default(),
             renderer,
             bindings,
             last_ime_cursor_pos: None,
-            resize_state: None,
             #[cfg(target_os = "macos")]
             allow_manual_dragging: config.navigation.is_enabled(),
             last_chrome_press: None,
@@ -408,7 +424,7 @@ impl Screen<'_> {
     /// restore visibility after a mid-composition scroll.
     ///
     /// Selection follows what the equivalent plain typing does: plain
-    /// input drops it (`send_bytes`), search typing drops it only
+    /// input drops it (`send_write`), search typing drops it only
     /// outside vi mode (`search_input` keeps a vi visual selection).
     pub fn set_ime_preedit(&mut self, preedit: Option<crate::ime::Preedit>) -> bool {
         let composing = preedit.is_some();
@@ -554,6 +570,15 @@ impl Screen<'_> {
         let was_focused = self.renderer.is_window_focused;
         self.renderer = Renderer::new(config);
         self.renderer.is_window_focused = was_focused;
+        // Every terminal answers color queries from the palette; give
+        // them the new one.
+        let colors = rio_backend::config::colors::term::List::from(&config.colors);
+        self.context_manager.config.colors = colors;
+        for grid in self.context_manager.contexts_mut() {
+            for item in grid.contexts_mut().values_mut() {
+                item.val.terminal.lock().set_default_colors(colors);
+            }
+        }
         if let Some(mut island) = old_island {
             island.update_colors(
                 config.colors.tabs,
@@ -587,17 +612,26 @@ impl Screen<'_> {
                 current_context.dimension.line_height = config.line_height;
             }
 
-            context_grid.update_dimensions(&mut self.sugarloaf);
+            context_grid.update_dimensions(&self.sugarloaf);
 
             for current_context in context_grid.contexts_mut().values_mut() {
                 let current_context = current_context.context_mut();
                 let mut terminal = current_context.terminal.lock();
                 current_context.renderable_content =
                     RenderableContent::from_cursor_config(&config.cursor);
-                let shape = config.cursor.shape;
-                terminal.cursor_shape = shape;
-                terminal.default_cursor_shape = shape;
-                terminal.blinking_cursor = config.cursor.blinking;
+                // The relayout above marked the pane dirty on the content
+                // just replaced; mark the new one, or an idle terminal in
+                // a background split keeps presenting the old metrics.
+                current_context
+                    .renderable_content
+                    .pending_update
+                    .set_dirty();
+                // The new default shows only while no program chose a
+                // style (an editor's insert-mode beam stays).
+                terminal.set_default_cursor_style(
+                    config.cursor.shape,
+                    config.cursor.blinking,
+                );
                 drop(terminal);
             }
         }
@@ -607,6 +641,9 @@ impl Screen<'_> {
 
         // Update keyboard config in context manager
         self.context_manager.config.keyboard = config.keyboard.clone();
+        // New terminals take the reloaded cursor defaults.
+        self.context_manager.config.cursor_shape = config.cursor.shape;
+        self.context_manager.config.cursor_blinking = config.cursor.blinking;
         self.context_manager.config.title = config.title.clone();
 
         // Re-evaluate the opaque flag — toggling `window.opacity` /
@@ -627,8 +664,9 @@ impl Screen<'_> {
         } else {
             self.sugarloaf.clear_background_image();
         }
-
-        self.resize_all_contexts();
+        if let Some(error) = working_dir_error(config) {
+            self.renderer.assistant.set_error(error);
+        }
     }
 
     #[inline]
@@ -655,10 +693,9 @@ impl Screen<'_> {
 
         self.context_manager
             .current_grid_mut()
-            .update_dimensions(&mut self.sugarloaf);
+            .update_dimensions(&self.sugarloaf);
 
         self.mark_dirty();
-        self.resize_all_contexts();
         self.refresh_titles();
         // Reflowed cursor displacement is layout, not travel.
         self.renderer.trail_cursor.snap();
@@ -679,8 +716,7 @@ impl Screen<'_> {
         let width = new_size.width as f32;
         let height = new_size.height as f32;
 
-        self.context_manager
-            .resize_all_grids(width, height, &mut self.sugarloaf);
+        self.context_manager.resize_all_grids(width, height);
 
         // A resize reflows the cursor; that displacement is layout,
         // not travel, and must not animate a smear.
@@ -746,38 +782,19 @@ impl Screen<'_> {
                     .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
             }
 
-            context_grid.update_dimensions(&mut self.sugarloaf);
+            context_grid.update_dimensions(&self.sugarloaf);
         }
 
         let width = new_size.width as f32;
         let height = new_size.height as f32;
 
-        self.context_manager
-            .resize_all_grids(width, height, &mut self.sugarloaf);
+        self.context_manager.resize_all_grids(width, height);
         self.refresh_titles();
         self.mark_dirty();
         // Rescaled cursor displacement is layout, not travel.
         self.renderer.trail_cursor.snap();
 
         self
-    }
-
-    #[inline]
-    pub fn resize_all_contexts(&mut self) {
-        // whenever a resize update happens: it will stored in
-        // the next layout, so once the messenger.send_resize triggers
-        // the wakeup from pty it will also trigger a sugarloaf.render()
-        // and then eventually a render with the new layout computation.
-        for context_grid in self.context_manager.contexts_mut() {
-            for context in context_grid.contexts_mut().values_mut() {
-                let ctx = context.context_mut();
-                let mut terminal = ctx.terminal.lock();
-                terminal.resize::<ContextDimension>(ctx.dimension);
-                drop(terminal);
-                let winsize = crate::renderer::utils::terminal_dimensions(&ctx.dimension);
-                let _ = ctx.messenger.send_resize(winsize);
-            }
-        }
     }
 
     #[inline]
@@ -972,6 +989,10 @@ impl Screen<'_> {
         };
 
         if !bytes.is_empty() {
+            if self.context_manager.close_if_exited() {
+                return;
+            }
+
             self.scroll_bottom_when_cursor_not_visible();
             self.clear_selection();
 
@@ -1033,7 +1054,7 @@ impl Screen<'_> {
                 && binding.action == Act::PasteSelection
             {
                 let content = clipboard.get(ClipboardType::Selection);
-                self.paste(&content, true);
+                self.paste_from_clipboard(content);
             }
         }
     }
@@ -1104,21 +1125,24 @@ impl Screen<'_> {
                 match &action {
                     Act::Run(program) => self.exec(program.program(), program.args()),
                     Act::Esc(s) => {
-                        self.paste(s, false);
+                        self.paste(s.clone(), false);
                     }
                     Act::Paste => {
                         let content = clipboard.get(ClipboardType::Clipboard);
-                        self.paste(&content, true);
+                        self.paste_from_clipboard(content);
                     }
                     Act::ClearSelection => {
                         self.clear_selection();
                     }
                     Act::PasteSelection => {
                         let content = clipboard.get(ClipboardType::Selection);
-                        self.paste(&content, true);
+                        self.paste_from_clipboard(content);
                     }
                     Act::Copy => {
                         self.copy_selection(ClipboardType::Clipboard, clipboard);
+                    }
+                    Act::CopyLastCommandOutput => {
+                        self.copy_last_command_output(clipboard);
                     }
                     Act::SelectAll => {
                         self.select_all();
@@ -1180,7 +1204,6 @@ impl Screen<'_> {
                         let context = self.context_manager.current_mut();
                         let mut terminal = context.terminal.lock();
                         terminal.toggle_vi_mode();
-                        let has_vi_mode_enabled = terminal.mode().contains(Mode::VI);
                         drop(terminal);
                         context
                             .renderable_content
@@ -1188,7 +1211,6 @@ impl Screen<'_> {
                             .set_terminal_damage(
                                 rio_backend::event::TerminalDamage::Full,
                             );
-                        self.renderer.set_vi_mode(has_vi_mode_enabled);
                         self.mark_dirty();
                     }
                     Act::ViMotion(motion) => {
@@ -1297,12 +1319,10 @@ impl Screen<'_> {
                         self.split_down();
                     }
                     Act::MoveDividerUp => {
-                        // User wants divider to move up visually, which means expanding the bottom split
-                        self.move_divider_down();
+                        self.move_divider_up();
                     }
                     Act::MoveDividerDown => {
-                        // User wants divider to move down visually, which means expanding the top split
-                        self.move_divider_up();
+                        self.move_divider_down();
                     }
                     Act::MoveDividerLeft => {
                         self.move_divider_left();
@@ -1639,12 +1659,8 @@ impl Screen<'_> {
             + self.renderer.island.as_ref().map_or(0.0, |i| i.height());
         let _ = config.margin.left;
         let rich_text_id = next_rich_text_id();
-        self.context_manager.split_from_config(
-            rich_text_id,
-            false,
-            config,
-            &mut self.sugarloaf,
-        );
+        self.context_manager
+            .split_from_config(rich_text_id, false, config);
 
         self.refresh_titles();
         self.mark_dirty();
@@ -1652,8 +1668,7 @@ impl Screen<'_> {
 
     pub fn split_right(&mut self) {
         let rich_text_id = next_rich_text_id();
-        self.context_manager
-            .split(rich_text_id, false, &mut self.sugarloaf);
+        self.context_manager.split(rich_text_id, false);
 
         self.refresh_titles();
         self.mark_dirty();
@@ -1661,19 +1676,15 @@ impl Screen<'_> {
 
     pub fn split_down(&mut self) {
         let rich_text_id = next_rich_text_id();
-        self.context_manager
-            .split(rich_text_id, true, &mut self.sugarloaf);
+        self.context_manager.split(rich_text_id, true);
 
         self.refresh_titles();
         self.mark_dirty();
     }
 
     pub fn move_divider_up(&mut self) {
-        let amount = 20.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_up(amount, &mut self.sugarloaf)
-        {
+        let amount = 20.0; // logical pixels per keypress
+        if self.context_manager.move_divider_up(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1681,11 +1692,8 @@ impl Screen<'_> {
     }
 
     pub fn move_divider_down(&mut self) {
-        let amount = 20.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_down(amount, &mut self.sugarloaf)
-        {
+        let amount = 20.0; // logical pixels per keypress
+        if self.context_manager.move_divider_down(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1693,11 +1701,8 @@ impl Screen<'_> {
     }
 
     pub fn move_divider_left(&mut self) {
-        let amount = 40.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_left(amount, &mut self.sugarloaf)
-        {
+        let amount = 40.0; // logical pixels per keypress
+        if self.context_manager.move_divider_left(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1705,11 +1710,8 @@ impl Screen<'_> {
     }
 
     pub fn move_divider_right(&mut self) {
-        let amount = 40.0; // Default movement amount
-        if self
-            .context_manager
-            .move_divider_right(amount, &mut self.sugarloaf)
-        {
+        let amount = 40.0; // logical pixels per keypress
+        if self.context_manager.move_divider_right(amount) {
             self.mark_dirty();
             // Divider displacement is layout, not cursor travel.
             self.renderer.trail_cursor.snap();
@@ -1728,8 +1730,7 @@ impl Screen<'_> {
         // Update the old tab's rich text positions to reflect the new margin
         // (on Linux/Windows when hide_if_single transitions from hidden to visible)
         #[cfg(not(target_os = "macos"))]
-        self.context_manager.contexts_mut()[old_index]
-            .update_dimensions(&mut self.sugarloaf);
+        self.context_manager.contexts_mut()[old_index].update_dimensions(&self.sugarloaf);
 
         // Allocate panel id; the layout pass handles positioning via
         // `ContextDimension` once the new tab's grid is built.
@@ -1778,7 +1779,7 @@ impl Screen<'_> {
                 self.resize_top_or_bottom_line(1);
                 self.context_manager
                     .current_grid_mut()
-                    .update_dimensions(&mut self.sugarloaf);
+                    .update_dimensions(&self.sugarloaf);
                 self.mark_dirty();
             }
             return;
@@ -1828,7 +1829,7 @@ impl Screen<'_> {
                 scaled_bottom,
                 margin.left,
             ));
-            context_grid.update_dimensions(&mut self.sugarloaf);
+            context_grid.update_dimensions(&self.sugarloaf);
         }
 
         // The tab strip appearing or vanishing shifts every panel;
@@ -1964,6 +1965,19 @@ impl Screen<'_> {
         drop(terminal);
 
         clipboard.set(ty, text);
+    }
+
+    pub fn copy_last_command_output(&mut self, clipboard: &mut Clipboard) {
+        let terminal = self.context_manager.current_mut().terminal.lock();
+        let text = terminal
+            .last_command_output()
+            .and_then(|output| terminal.command_output_text(&output))
+            .filter(|s| !s.is_empty());
+        drop(terminal);
+
+        if let Some(text) = text {
+            clipboard.set(ClipboardType::Clipboard, text);
+        }
     }
 
     #[inline]
@@ -2154,45 +2168,46 @@ impl Screen<'_> {
                 return false;
             }
 
-            // Mark the hint range as damaged so it gets re-rendered.
-            //
-            // Two damage signals are required:
-            // * Terminal-side: `update_selection_damage` marks the affected
-            // lines so the partial render path knows what to redraw.
-            // * Renderer-side: `pending_update.set_terminal_damage(Full)`
-            // ensures the render loop doesn't early-exit on
-            // `!pending_update.is_dirty()`
+            // The highlight paints over rows without changing them, so
+            // the rows of the previous highlight and of this one are
+            // marked for the next snapshot: that both copies them and
+            // makes the frame a partial one.
             {
                 let mut terminal = current.terminal.lock();
-                let display_offset = terminal.display_offset();
-
-                let hint_range = rio_backend::selection::SelectionRange::new(
+                if let Some(old) = &current.renderable_content.highlighted_hint {
+                    terminal.damage_range_rows(
+                        &rio_backend::selection::SelectionRange::new(
+                            old.start, old.end, false,
+                        ),
+                    );
+                }
+                terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
                     hint_match.start,
                     hint_match.end,
                     false,
-                );
-                terminal.update_selection_damage(Some(hint_range), display_offset);
+                ));
             }
 
             current
                 .renderable_content
                 .pending_update
-                .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
             current.renderable_content.highlighted_hint = Some(hint_match);
             true
         } else {
-            if current.renderable_content.highlighted_hint.is_some() {
+            if let Some(old) = &current.renderable_content.highlighted_hint {
                 let mut terminal = current.terminal.lock();
-                let display_offset = terminal.display_offset();
-                terminal.update_selection_damage(None, display_offset);
+                terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
+                    old.start, old.end, false,
+                ));
             }
 
-            // Force a render so the previously-highlighted line clears.
+            // A render so the previously highlighted rows clear.
             if had_highlight {
                 current
                     .renderable_content
                     .pending_update
-                    .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                    .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
             }
             current.renderable_content.highlighted_hint = None;
             had_highlight
@@ -2208,10 +2223,16 @@ impl Screen<'_> {
         let current = self.context_manager.current_mut();
         let had_highlight = current.renderable_content.highlighted_hint.is_some();
 
-        if had_highlight {
+        if let Some(old) = &current.renderable_content.highlighted_hint {
             let mut terminal = current.terminal.lock();
-            let display_offset = terminal.display_offset();
-            terminal.update_selection_damage(None, display_offset);
+            terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
+                old.start, old.end, false,
+            ));
+            drop(terminal);
+            current
+                .renderable_content
+                .pending_update
+                .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
         }
 
         current.renderable_content.highlighted_hint = None;
@@ -2351,7 +2372,7 @@ impl Screen<'_> {
         let hint_config = std::rc::Rc::new(rio_backend::config::hints::Hint {
             regex: None,
             hyperlinks: true,
-            post_processing: true,
+            post_processing: false,
             persist: false,
             action: rio_backend::config::hints::HintAction::Action {
                 action: rio_backend::config::hints::HintInternalAction::Open,
@@ -2360,13 +2381,8 @@ impl Screen<'_> {
             binding: None,
         });
 
-        let mut uri = hyperlink.uri().to_string();
-        if hint_config.post_processing {
-            uri = post_process_hyperlink_uri(&uri);
-        }
-
         Some(crate::hints::HintMatch {
-            text: uri,
+            text: hyperlink.uri().to_string(),
             start: rio_backend::crosswords::pos::Pos::new(point.row, start_col),
             end: rio_backend::crosswords::pos::Pos::new(point.row, end_col),
             hint: hint_config,
@@ -2462,9 +2478,9 @@ impl Screen<'_> {
             let main_fd = *self.ctx().current().main_fd;
             let shell_pid = &self.ctx().current().shell_pid;
             match teletypewriter::spawn_daemon(program, args, main_fd, *shell_pid) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
+                Ok(_) => log::debug!("Launched {} with args {:?}", program, args),
                 Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
+                    log::warn!("Unable to launch {} with args {:?}", program, args)
                 }
             }
         }
@@ -2472,9 +2488,9 @@ impl Screen<'_> {
         #[cfg(windows)]
         {
             match teletypewriter::spawn_daemon(program, args) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
+                Ok(_) => log::debug!("Launched {} with args {:?}", program, args),
                 Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
+                    log::warn!("Unable to launch {} with args {:?}", program, args)
                 }
             }
         }
@@ -3614,15 +3630,9 @@ impl Screen<'_> {
             self.mouse.left_button_state = ElementState::Released;
         }
 
-        if self.get_mode().contains(Mode::FOCUS_IN_OUT) {
-            let chr = if is_focused { "I" } else { "O" };
-
-            let msg = format!("\x1b[{chr}");
-            self.ctx_mut()
-                .current_mut()
-                .messenger
-                .send_write(msg.into_bytes());
-        }
+        // Which pane, if any, is focused from a program's view is the
+        // context manager's call: it also changes on tab and split switches.
+        self.context_manager.set_window_focus(is_focused);
     }
 
     #[inline]
@@ -3635,6 +3645,9 @@ impl Screen<'_> {
         let dim = self.context_manager.current().dimension.dimension;
         let width = dim.width as f64;
         let height = dim.height as f64;
+        if !(width > 0.0 && height > 0.0) {
+            return;
+        }
         let mode = self.get_mode();
 
         const MOUSE_WHEEL_UP: u8 = 64;
@@ -3720,50 +3733,64 @@ impl Screen<'_> {
     }
 
     #[inline]
-    pub fn paste(&mut self, text: &str, bracketed: bool) {
+    /// Paste what the user pasted from a clipboard, first asking them
+    /// if it could run commands (`paste-protection`): the text is held by
+    /// the confirmation dialog, which pastes it on yes.
+    pub fn paste_from_clipboard(&mut self, text: String) {
+        // Windows ends every line on its clipboard with CRLF, which would
+        // paste as two line breaks (#1669): line endings as text has them
+        // before the paste is checked, shown or sent.
+        #[cfg(windows)]
+        let text = rio_backend::paste::from_windows_clipboard(text);
+        let bracketed = self.get_mode().contains(Mode::BRACKETED_PASTE);
+        if !self.search_active()
+            && self
+                .renderer
+                .confirm_paste
+                .needs_confirmation(&text, bracketed)
+        {
+            self.renderer.confirm_paste.hold(text, bracketed);
+            self.mark_dirty();
+            return;
+        }
+        self.paste(text, true);
+    }
+
+    /// Paste `text`, bracketed when `bracketed` and the program asked for
+    /// it. The text is encoded in its own buffer and written between the
+    /// markers, never copied: a large paste costs one pass over it.
+    pub fn paste(&mut self, text: String, bracketed: bool) {
         if self.search_active() {
             for c in text.chars() {
                 self.search_input(c);
             }
-        } else if bracketed && self.get_mode().contains(Mode::BRACKETED_PASTE) {
+            return;
+        }
+
+        if !text.is_empty() && self.context_manager.close_if_exited() {
+            return;
+        }
+
+        if bracketed && self.get_mode().contains(Mode::BRACKETED_PASTE) {
             self.scroll_bottom_when_cursor_not_visible();
             self.clear_selection();
 
-            self.ctx_mut()
-                .current_mut()
-                .messenger
-                .send_write(&b"\x1b[200~"[..]);
-
-            // Write filtered escape sequences.
-            //
-            // We remove `\x1b` to ensure it's impossible for the pasted text to write the bracketed
-            // paste end escape `\x1b[201~` and `\x03` since some shells incorrectly terminate
-            // bracketed paste on its receival.
-            let filtered = text.replace(['\x1b', '\x03'], "");
-            self.ctx_mut()
-                .current_mut()
-                .messenger
-                .send_write(filtered.into_bytes());
-
-            self.ctx_mut()
-                .current_mut()
-                .messenger
-                .send_write(&b"\x1b[201~"[..]);
+            // The markers, and the text with its control bytes as
+            // spaces so it can't end the bracket or act as tty input.
+            let encoded = rio_backend::paste::encode_owned(text, true);
+            let messenger = &self.ctx_mut().current_mut().messenger;
+            messenger.send_write(encoded.start);
+            messenger.send_write(encoded.text);
+            messenger.send_write(encoded.end);
         } else {
             let payload = if bracketed {
-                // In non-bracketed (ie: normal) mode, terminal applications cannot distinguish
-                // pasted data from keystrokes.
-                //
-                // In theory, we should construct the keystrokes needed to produce the data we are
-                // pasting... since that's neither practical nor sensible (and probably an
-                // impossible task to solve in a general way), we'll just replace line breaks
-                // (windows and unix style) with a single carriage return (\r, which is what the
-                // Enter key produces).
-                text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+                // The program can't tell a paste from typing: control
+                // bytes become spaces and LF is what Enter sends.
+                rio_backend::paste::encode_owned(text, false).text
             } else {
                 // When we explicitly disable bracketed paste don't manipulate with the input,
                 // so we pass user input as is.
-                text.to_owned().into_bytes()
+                text.into_bytes()
             };
 
             self.ctx_mut().current_mut().messenger.send_write(payload);
@@ -3864,7 +3891,7 @@ impl Screen<'_> {
             }
             PaletteAction::Paste => {
                 let content = clipboard.get(ClipboardType::Clipboard);
-                self.paste(&content, true);
+                self.paste_from_clipboard(content);
             }
             PaletteAction::SearchForward => {
                 self.start_search(Direction::Right);
@@ -3907,32 +3934,58 @@ impl Screen<'_> {
         }
 
         if is_search_active {
-            // Update search hints in renderable content
-            let terminal = self.context_manager.current().terminal.lock();
-            let hints = self
-                .search_state
-                .dfas_mut()
-                .map(|dfas| HintMatches::visible_regex_matches(&terminal, dfas));
-            drop(terminal);
-
-            self.context_manager
-                .current_mut()
-                .renderable_content
-                .hint_matches = hints.map(|h| h.iter().cloned().collect());
-
-            // Force invalidation for search with full damage
-            {
-                let current = self.context_manager.current_mut();
+            // The matches are found again every frame while searching,
+            // and the rows whose highlight changed are marked before the
+            // snapshot copies them; the panel only has to enter the
+            // render path. The focused match lives on the screen, so
+            // its rows are marked here when it moves.
+            let focused = self.search_state.focused_match.clone();
+            let current = self.context_manager.current_mut();
+            if focused != self.last_focused_match {
+                let mut terminal = current.terminal.lock();
+                for regex_match in self.last_focused_match.iter().chain(focused.iter()) {
+                    terminal.damage_range_rows(
+                        &rio_backend::selection::SelectionRange::new(
+                            *regex_match.start(),
+                            *regex_match.end(),
+                            false,
+                        ),
+                    );
+                }
+                drop(terminal);
                 current
                     .renderable_content
                     .pending_update
-                    .set_terminal_damage(rio_backend::event::TerminalDamage::Full);
+                    .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
+                self.last_focused_match = focused;
             }
+            current.renderable_content.pending_update.set_dirty();
+        } else if let Some(last) = self.last_focused_match.take() {
+            // The search ended: the focus is gone from its rows.
+            let current = self.context_manager.current_mut();
+            let mut terminal = current.terminal.lock();
+            terminal.damage_range_rows(&rio_backend::selection::SelectionRange::new(
+                *last.start(),
+                *last.end(),
+                false,
+            ));
+            drop(terminal);
+            current
+                .renderable_content
+                .pending_update
+                .set_terminal_damage(rio_backend::event::TerminalDamage::Partial);
         }
 
-        let (window_update, any_panel_dirty) = self
-            .renderer
-            .run(&mut self.sugarloaf, &mut self.context_manager);
+        let search_dfas = if is_search_active {
+            Some(self.search_state.dfas_mut())
+        } else {
+            None
+        };
+        let (window_update, any_panel_dirty) = self.renderer.run(
+            &mut self.sugarloaf,
+            &mut self.context_manager,
+            search_dfas,
+        );
 
         if self.renderer.custom_mouse_cursor {
             let scale = self.sugarloaf.scale_factor();
@@ -3966,8 +4019,8 @@ impl Screen<'_> {
                 // rows; today's clamps keep it non-negative, but a
                 // negative Line wrapping through `as usize` would fling
                 // the trail target off by ~10^18 px, so clamp first.
-                let cursor_row = cursor.state.pos.row.0.max(0) as usize;
-                let cursor_col = cursor.state.pos.col.0;
+                let cursor_row = cursor.pos.row.0.max(0) as usize;
+                let cursor_col = cursor.pos.col.0;
 
                 // Cursor position in physical pixels.
                 let cursor_px_x = origin_x + cursor_col as f32 * cell_width;
@@ -3978,12 +4031,15 @@ impl Screen<'_> {
                     cursor_px_y,
                     cell_width,
                     cell_height,
-                    cursor.state.content,
-                    cursor.state.is_visible(),
+                    cursor.content,
+                    cursor.is_visible(),
                     current.route_id,
                 );
 
-                let cursor_color = self.renderer.named_colors.cursor;
+                let cursor_color = self.renderer.cursor_color(
+                    &current.renderable_content.term_colors,
+                    current.renderable_content.is_vi_mode,
+                );
                 self.renderer.trail_cursor.draw(
                     &mut self.sugarloaf,
                     scale_factor,
@@ -4054,10 +4110,7 @@ impl Screen<'_> {
                 /// configured shape so the user can tell IME is
                 /// taking input.
                 cursor_preedit: bool,
-                /// Resolved cursor color: OSC 12 wins, then config /
-                /// theme `cursor`.
-                /// `state.colors.cursor → config.cursor_color`
-                /// resolution. Per-panel
+                /// Resolved by `Renderer::cursor_color`. Per-panel
                 /// because each terminal can issue its own OSC 12.
                 cursor_color: rio_backend::config::colors::ColorArray,
                 is_active: bool,
@@ -4144,6 +4197,19 @@ impl Screen<'_> {
                 // and put them back at the end of the render pass so
                 // the next frame's `Renderer::run` resumes the same
                 // allocations.
+                // The row the cursor left and the row it is on shape
+                // differently when the cursor cell is a run of its own.
+                // Neither changed, so they are marked here from the
+                // rows already held instead of copied again, and a
+                // frame that was only a cursor move becomes a partial
+                // one so the emit loop rebuilds them.
+                let cursor = &ctx.renderable_content.cursor;
+                let shaped_cursor = (self.renderer.cursor_shaping_break
+                    && cursor.is_visible()
+                    && cursor.content != rio_backend::ansi::CursorShape::Hidden)
+                    .then_some((cursor.pos.row.0 as u16, cursor.pos.col.0 as u16));
+                let cursor_rows_marked =
+                    ctx.renderable_content.mark_cursor_rows(shaped_cursor);
                 let visible_rows =
                     std::mem::take(&mut ctx.renderable_content.visible_rows);
                 let row_styles = std::mem::take(&mut ctx.renderable_content.row_styles);
@@ -4158,6 +4224,16 @@ impl Screen<'_> {
                     &mut ctx.renderable_content.frame_damage,
                     rio_backend::event::TerminalDamage::Noop,
                 );
+                let damage = if cursor_rows_marked
+                    && matches!(
+                        damage,
+                        rio_backend::event::TerminalDamage::Noop
+                            | rio_backend::event::TerminalDamage::CursorOnly
+                    ) {
+                    rio_backend::event::TerminalDamage::Partial
+                } else {
+                    damage
+                };
                 let hint_matches = ctx.renderable_content.hint_matches.clone();
                 let is_active = *key == active_key;
                 // `focused_match` lives on `Screen::search_state` — it's
@@ -4186,7 +4262,7 @@ impl Screen<'_> {
                 } else {
                     None
                 };
-                let cursor_shape = cursor.state.content;
+                let cursor_shape = cursor.content;
                 let cursor_blinking = ctx.renderable_content.has_blinking_enabled;
                 let cursor_blink_visible =
                     !cursor_blinking || ctx.renderable_content.is_blinking_cursor_visible;
@@ -4199,9 +4275,9 @@ impl Screen<'_> {
                         rio_grid::preedit::PreeditLine::new(
                             &preedit.text,
                             preedit.cursor,
-                            (cursor.state.pos.row.0.max(0) as usize)
+                            (cursor.pos.row.0.max(0) as usize)
                                 .min(ctx.renderable_content.screen_lines.max(1) - 1),
-                            cursor.state.pos.col.0,
+                            cursor.pos.col.0,
                             ctx.renderable_content.columns.max(1),
                         )
                     })
@@ -4209,14 +4285,11 @@ impl Screen<'_> {
                     None
                 };
                 let cursor_preedit = preedit_line.is_some();
-                // OSC 12 wins; otherwise fall back to the named-color
-                // theme value. `Renderer::color`'s fallback (the
-                // indexed-color List) is not populated for the Cursor
-                // slot — `List::fill_named` skips it — so we read
-                // `named_colors.cursor` directly.
-                let cursor_color = term_colors
-                    [rio_backend::config::colors::NamedColor::Cursor as usize]
-                    .unwrap_or(self.renderer.named_colors.cursor);
+                // `vi-cursor` in Vi mode; otherwise OSC 12, then the
+                // theme `cursor`.
+                let cursor_color = self
+                    .renderer
+                    .cursor_color(&term_colors, ctx.renderable_content.is_vi_mode);
                 panels.push(PanelFrame {
                     route_id: ctx.route_id,
                     layout_rect: item.layout_rect,
@@ -4229,9 +4302,9 @@ impl Screen<'_> {
                     row_styles,
                     extras,
                     term_colors,
-                    cursor_col: cursor.state.pos.col.0 as u16,
-                    cursor_row: cursor.state.pos.row.0 as u16,
-                    cursor_visible: cursor.state.is_visible(),
+                    cursor_col: cursor.pos.col.0 as u16,
+                    cursor_row: cursor.pos.row.0 as u16,
+                    cursor_visible: cursor.is_visible(),
                     cursor_shape,
                     cursor_blinking,
                     cursor_blink_visible,
@@ -4298,6 +4371,7 @@ impl Screen<'_> {
                     /// Per-row decision: walk `visible_rows` and
                     /// rebuild rows whose `dirty` bit is set.
                     Dirty,
+                    Scroll(rio_backend::event::ScrollDamage),
                 }
                 let rows_to_rebuild = if force_full {
                     RowsToRebuild::All
@@ -4306,6 +4380,16 @@ impl Screen<'_> {
                         rio_backend::event::TerminalDamage::Full => RowsToRebuild::All,
                         rio_backend::event::TerminalDamage::Partial => {
                             RowsToRebuild::Dirty
+                        }
+                        rio_backend::event::TerminalDamage::Scroll(_)
+                            if p.preedit_line.is_some()
+                                || p.focused_match.is_some()
+                                || (p.is_active && self.last_preedit_row.is_some()) =>
+                        {
+                            RowsToRebuild::All
+                        }
+                        rio_backend::event::TerminalDamage::Scroll(scroll) => {
+                            RowsToRebuild::Scroll(scroll)
                         }
                         rio_backend::event::TerminalDamage::CursorOnly
                         | rio_backend::event::TerminalDamage::Noop => RowsToRebuild::None,
@@ -4416,7 +4500,8 @@ impl Screen<'_> {
                             preedit_row.as_ref(),
                             &mut bg_scratch,
                         );
-                        let cursor_col_for_row = if p.cursor_visible
+                        let cursor_col_for_row = if renderer_ref.cursor_shaping_break
+                            && p.cursor_visible
                             && (y as u16) == p.cursor_row
                             && p.cursor_shape != rio_backend::ansi::CursorShape::Hidden
                         {
@@ -4460,19 +4545,31 @@ impl Screen<'_> {
                         // atlas-full clear inside `rebuild_row` can
                         // re-set it for the recovery pass below.
                         grid.mark_full_rebuild_done();
+                        // The snapshot's full copy marked every row; clear
+                        // the bits here or the next partial frame rebuilds
+                        // the whole screen again.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
                             rebuild_row(p, y, grid, rasterizer);
+                            p.visible_rows[y].dirty = false;
                         }
                     }
-                    RowsToRebuild::Dirty => {
+                    RowsToRebuild::Dirty | RowsToRebuild::Scroll(_) => {
+                        let rotated = match rows_to_rebuild {
+                            RowsToRebuild::Scroll(scroll) => grid.scroll_rows(
+                                scroll.start as u32,
+                                scroll.end as u32,
+                                scroll.delta,
+                            ),
+                            _ => true,
+                        };
                         // Walk the snapshot rows; rebuild + clear the
                         // per-row dirty bit. Set by `snapshot_visible`
                         // for rows it copied this frame; cleared here
                         // so next frame starts clean.
                         #[allow(clippy::needless_range_loop)]
                         for y in 0..p.visible_rows.len() {
-                            if !p.visible_rows[y].dirty {
+                            if !p.visible_rows[y].dirty && rotated {
                                 continue;
                             }
                             rebuild_row(p, y, grid, rasterizer);
@@ -4480,7 +4577,6 @@ impl Screen<'_> {
                         }
                     }
                 }
-
                 // The composition is painted into the row's CPU
                 // cells, so its row must rebuild whenever the overlay
                 // exists, moved, or just disappeared — even when
@@ -4666,11 +4762,11 @@ impl Screen<'_> {
             // (rows, per-cell styles, extras table). Closed routes
             // simply drop their PanelFrame; the context (and its
             // renderable_content) is gone too.
-            for (_, item) in self
+            for item in self
                 .context_manager
                 .current_grid_mut()
                 .contexts_mut()
-                .iter_mut()
+                .values_mut()
             {
                 let route_id = item.val.route_id;
                 if let Some(idx) = panels.iter().position(|p| p.route_id == route_id) {
@@ -4704,7 +4800,6 @@ impl Screen<'_> {
         // In case the configuration of blinking cursor is enabled
         // TODO: enable blinking for selection after adding debounce (https://github.com/raphamorim/rio/issues/437)
         if self.renderer.is_window_focused
-            && self.renderer.config_has_blinking_enabled
             && self.selection_is_empty()
             && self
                 .context_manager
@@ -4738,7 +4833,7 @@ impl Screen<'_> {
         };
 
         let layout = current_item.val.dimension;
-        let cursor_pos = current_item.val.renderable_content.cursor.state.pos;
+        let cursor_pos = current_item.val.renderable_content.cursor.pos;
 
         // While composing, the candidate popup follows the IME caret,
         // not the terminal cursor: the composition renders inline and
@@ -4780,7 +4875,7 @@ impl Screen<'_> {
 
         // Validate dimensions before calculation
         if cell_width <= 0.0 || cell_height <= 0.0 {
-            tracing::warn!(
+            log::warn!(
                 "Invalid cell dimensions for IME cursor positioning: {}x{}",
                 cell_width,
                 cell_height
@@ -4800,7 +4895,7 @@ impl Screen<'_> {
 
         // Validate final coordinates
         if pixel_x.is_nan() || pixel_y.is_nan() || pixel_x < 0.0 || pixel_y < 0.0 {
-            tracing::warn!("Invalid IME cursor coordinates: ({}, {})", pixel_x, pixel_y);
+            log::warn!("Invalid IME cursor coordinates: ({}, {})", pixel_x, pixel_y);
             return;
         }
 
@@ -4901,7 +4996,7 @@ impl Screen<'_> {
                     clipboard.set(ClipboardType::Clipboard, hint_match.text.clone());
                 }
                 HintInternalAction::Paste => {
-                    self.paste(&hint_match.text, true);
+                    self.paste(hint_match.text.clone(), true);
                 }
                 HintInternalAction::Select => {
                     // Set selection to the hint match
@@ -5099,59 +5194,8 @@ fn shell_execute_open(target: &str) {
     // that appears to do nothing at all.
     let code = result as isize;
     if code <= 32 {
-        tracing::warn!("ShellExecuteW could not open {target}: code {code}");
+        log::warn!("ShellExecuteW could not open {target}: code {code}");
     }
-}
-
-/// Apply post-processing to hyperlink URIs to remove trailing delimiters and handle uneven brackets.
-fn post_process_hyperlink_uri(uri: &str) -> String {
-    let chars: Vec<char> = uri.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-
-    let mut end_idx = chars.len() - 1;
-    let mut open_parents = 0;
-    let mut open_brackets = 0;
-
-    // First pass: handle uneven brackets/parentheses
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            '(' => open_parents += 1,
-            '[' => open_brackets += 1,
-            ')' => {
-                if open_parents == 0 {
-                    // Unmatched closing parenthesis, truncate here
-                    end_idx = i.saturating_sub(1);
-                    break;
-                } else {
-                    open_parents -= 1;
-                }
-            }
-            ']' => {
-                if open_brackets == 0 {
-                    // Unmatched closing bracket, truncate here
-                    end_idx = i.saturating_sub(1);
-                    break;
-                } else {
-                    open_brackets -= 1;
-                }
-            }
-            _ => (),
-        }
-    }
-
-    // Second pass: remove trailing delimiters
-    while end_idx > 0 {
-        match chars[end_idx] {
-            '.' | ',' | ':' | ';' | '?' | '!' | '(' | '[' | '\'' => {
-                end_idx = end_idx.saturating_sub(1);
-            }
-            _ => break,
-        }
-    }
-
-    chars.into_iter().take(end_idx + 1).collect()
 }
 
 #[cfg(test)]
@@ -5190,61 +5234,39 @@ mod tests {
         };
         assert!(!stale.validates_double_click(origin));
     }
+}
+
+#[cfg(test)]
+mod working_dir_error_tests {
+    use super::working_dir_error;
+    use rio_backend::config::Config;
+    use rio_backend::error::RioErrorType;
+
+    fn with_dir(dir: Option<String>) -> Config {
+        Config {
+            working_dir: dir,
+            ..Config::default()
+        }
+    }
 
     #[test]
-    fn test_post_process_hyperlink_uri() {
-        // Test removing trailing parenthesis
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com)"),
-            "https://example.com"
-        );
+    fn unset_or_usable_is_no_error() {
+        assert!(working_dir_error(&with_dir(None)).is_none());
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(working_dir_error(&with_dir(Some(tmp))).is_none());
+        assert!(working_dir_error(&with_dir(Some("~".into()))).is_none());
+    }
 
-        // Test removing trailing comma
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com,"),
-            "https://example.com"
-        );
-
-        // Test removing trailing period
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com."),
-            "https://example.com"
-        );
-
-        // Test handling balanced parentheses (should keep them)
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com/path(with)parens"),
-            "https://example.com/path(with)parens"
-        );
-
-        // Test handling unbalanced parentheses
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com/path)"),
-            "https://example.com/path"
-        );
-
-        // Test handling multiple trailing delimiters
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com.'),"),
-            "https://example.com"
-        );
-
-        // Test markdown-style URLs
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com)"),
-            "https://example.com"
-        );
-
-        // Test handling unbalanced brackets
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com/path]"),
-            "https://example.com/path"
-        );
-
-        // Test balanced brackets (should keep them)
-        assert_eq!(
-            post_process_hyperlink_uri("https://example.com/path[with]brackets"),
-            "https://example.com/path[with]brackets"
-        );
+    #[test]
+    fn a_missing_directory_is_reported() {
+        let missing = std::env::temp_dir()
+            .join("rio-working-dir-that-does-not-exist")
+            .to_string_lossy()
+            .into_owned();
+        let error = working_dir_error(&with_dir(Some(missing))).expect("reported");
+        assert!(matches!(
+            error.report,
+            RioErrorType::InvalidWorkingDirectory(ref why) if why.contains("can't be opened")
+        ));
     }
 }

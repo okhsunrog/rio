@@ -44,7 +44,7 @@ targets = [
 # downstream crate (`frontends/rioterm/Cargo.toml`).
 wgpu = { workspace = true, optional = true }
 bytemuck = { workspace = true }
-tracing = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 image_rs = { workspace = true }
 rio-graphics = { workspace = true, features = ["glyph"] }
@@ -300,3 +300,7 @@ web-sys = { version = "0.3.61", features = [
     "WebGl2RenderingContext",
     "CanvasRenderingContext2d",
 ] }
+
+[[bench]]
+name = "shape"
+harness = false

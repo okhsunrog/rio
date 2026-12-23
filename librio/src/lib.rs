@@ -7,7 +7,17 @@ mod render_state;
 pub use key::{
     encode as encode_key, EncodeContext, Key, KeyAction, KeyEvent, KittyFlags, Modifiers,
 };
-pub use render_state::{RenderState, ViewportSelection};
+pub use render_state::{
+    ImageLayer, ImagePlacement, ImageProtocol, RenderState, ViewportSelection,
+};
+/// What a host that draws Glyph Protocol glyphs needs: the registry's
+/// entries, their placement (§8.5), and the `glyf` and `vg` decoders.
+#[cfg(feature = "graphics")]
+pub use rio_graphics::{
+    glyph::{glyf_decode, glyph_registry},
+    glyph_layout, glyph_vector,
+};
+pub use rio_vt::ansi::glyph_protocol::GlyphFormat;
 pub use rio_vt::clipboard::ClipboardType;
 pub use rio_vt::config::colors::term::TermColors;
 pub use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor};
@@ -15,6 +25,7 @@ pub use rio_vt::crosswords::grid::row::Row;
 pub use rio_vt::crosswords::pos::Column;
 pub use rio_vt::crosswords::square::{Extras, Square};
 pub use rio_vt::crosswords::style::{Style, StyleFlags};
+pub use rio_vt::event::{BlockedKind, ProgramState, ProgramStatus, ProgramStatusEvent};
 pub use rio_vt::grapheme_lut::cluster_width;
 pub use rio_vt::selection::SelectionRange;
 
@@ -22,7 +33,7 @@ pub use rio_vt::ansi::CursorShape;
 pub use rio_vt::crosswords::pos::Side;
 use rio_vt::crosswords::pos::{Column as PosColumn, Line, Pos};
 use rio_vt::crosswords::{Crosswords, Mode};
-use rio_vt::event::sync::FairMutex;
+use rio_vt::event::sync::TerminalLock;
 #[cfg(feature = "pty")]
 use rio_vt::event::Msg;
 #[cfg(feature = "pty")]
@@ -34,9 +45,7 @@ use rio_vt::selection::{Selection, SelectionType};
 use std::borrow::Cow;
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-#[cfg(feature = "pty")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(all(feature = "pty", target_os = "windows"))]
 use teletypewriter::create_pty;
 #[cfg(all(feature = "pty", not(target_os = "windows")))]
@@ -113,7 +122,80 @@ impl rio_vt::crosswords::grid::Dimensions for GridSize {
     }
 }
 
+/// The longest notification title, in bytes, an embedder is given.
+pub const NOTIFICATION_TITLE_MAX: usize = 64;
+/// The longest notification body, in bytes, an embedder is given.
+pub const NOTIFICATION_BODY_MAX: usize = 256;
+
+/// Whether a character may show in a notification. Control characters,
+/// bidirectional marks, overrides and isolates, and invisible spaces are
+/// dropped: with them a program could disguise what it shows (reverse
+/// the text, pass for another app). Joiners stay, as emoji need them.
+fn shown(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// A notification's text as given to the embedder: the characters that
+/// may show, at most `max` bytes of them.
+fn notification_text(s: &str, max: usize) -> String {
+    cut(s.chars().filter(|&c| shown(c)).collect(), max)
+}
+
+/// How often a surface may notify, as ghostty does: at most once a
+/// second, and the same notification at most once in five seconds. Any
+/// program can send them (over ssh, from a file being printed), and each
+/// one would reach the system.
+#[derive(Default)]
+struct NotifyLimit {
+    /// When the last one went, and a hash of its title and body.
+    last: Option<(rio_vt::time::Instant, u64)>,
+}
+
+impl NotifyLimit {
+    fn allow(&mut self, now: rio_vt::time::Instant, title: &str, body: &str) -> bool {
+        use rio_vt::time::Duration;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (title, body).hash(&mut hasher);
+        let digest = hasher.finish();
+        if let Some((at, last)) = self.last {
+            let since = now.saturating_duration_since(at);
+            if since < Duration::from_secs(1)
+                || (last == digest && since < Duration::from_secs(5))
+            {
+                return false;
+            }
+        }
+        self.last = Some((now, digest));
+        true
+    }
+}
+
+/// `s` cut to at most `max` bytes, at a character boundary.
+fn cut(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Action {
     SetTitle {
         title: String,
@@ -127,6 +209,34 @@ pub enum Action {
     Progress {
         state: u8,
         value: u8,
+    },
+    /// OSC 7501 program status: a validated report, or a lifecycle event
+    /// (new prompt, full reset) after which the embedder must drop
+    /// records. Records themselves live in the embedder.
+    ProgramStatus(ProgramStatusEvent),
+    /// A shell command finished (OSC 133 `D` after a `C`). `exit_status`
+    /// is `None` when the shell sent none; `duration` runs from the
+    /// start of the command's output.
+    CommandFinished {
+        exit_status: Option<i32>,
+        duration: std::time::Duration,
+    },
+    /// A program asked for a desktop notification: OSC 9 (iTerm2: the text
+    /// after `9;` is the body) or OSC 777 `notify;title;body` (rxvt).
+    /// OSC 9 text that starts with a ConEmu sub-command and a `;` (`9;4;`
+    /// progress, `9;9;` working directory, `9;3;` and the others up to 12)
+    /// is not a notification.
+    ///
+    /// `title` is empty when the program sent none; `body` is never empty
+    /// (an empty one isn't sent). Control characters, bidirectional
+    /// controls and invisible spaces are taken out, then the two are cut
+    /// to [`NOTIFICATION_TITLE_MAX`] and [`NOTIFICATION_BODY_MAX`] bytes
+    /// at a character boundary. A surface sends at most one a second, and
+    /// the same one at most once in five seconds. Whether to show it, and
+    /// when, is the embedder's call.
+    DesktopNotification {
+        title: String,
+        body: String,
     },
 }
 
@@ -143,23 +253,163 @@ pub trait MaybeSendSync {}
 impl<T> MaybeSendSync for T {}
 
 pub trait SurfaceDelegate: MaybeSendSync + 'static {
+    /// The surface changed, and a [`RenderState::update`] would show it.
+    ///
+    /// It may not be repeated for later output until the next `update` of
+    /// the surface. A host that keeps its own "needs render" flag clears it
+    /// before calling `update`, not after: a wakeup that lands between the
+    /// update and the clear would otherwise be lost, and with it the output
+    /// that follows.
+    ///
+    /// Called with the surface's terminal locked, on librio's reader thread
+    /// or from inside any surface call that changes what is shown, such as
+    /// [`Surface::inject_output`], [`Surface::resize`] or [`Surface::scroll`].
+    /// Only flag or schedule work here; calling back into the surface
+    /// deadlocks.
     fn wakeup(&self, surface: SurfaceId);
     fn action(&self, _surface: SurfaceId, _action: Action) {}
     fn clipboard_write(&self, _surface: SurfaceId, _kind: ClipboardType, _text: String) {}
     fn close_surface(&self, _surface: SurfaceId) {}
+    /// Whether this delegate acts on `Action::ProgramStatus` (OSC 7501).
+    /// Read once per surface at creation. While false, the terminal
+    /// leaves the support query unanswered, so programs don't report to
+    /// a terminal that ignores them, and no program-status actions are
+    /// sent.
+    fn handles_program_status(&self) -> bool {
+        false
+    }
+    /// The Glyph Protocol payload formats this delegate draws. Read once
+    /// per surface at creation. Programs are offered exactly these, and
+    /// what they register is read with [`RenderState::glyph_version`]
+    /// and [`Surface::glyph`]. None by default, which leaves the
+    /// protocol off: a program probing for it gets no answer, as from a
+    /// terminal without it. Needs the `graphics` feature, which stores
+    /// registrations.
+    fn glyph_formats(&self) -> &'static [GlyphFormat] {
+        &[]
+    }
+    /// A program asked what draws `cp` (Glyph Protocol `q`). Only called
+    /// for a delegate that draws some format, and like [`Self::wakeup`]
+    /// with the terminal locked, so the only surface call allowed here is
+    /// [`Surface::glyph_query_reply`]. Answer with it once per query, in
+    /// order: right here, or later from any thread when looking the
+    /// codepoint up in the fonts is slow. Replies the terminal makes
+    /// after the query wait for that answer, so the program gets them in
+    /// the order it asked; a query never answered holds them forever.
+    fn glyph_query(&self, _surface: SurfaceId, _cp: u32) {}
     /// Bytes the terminal wants delivered to the child process. Only called
     /// on non-`pty` builds, where the host owns the transport (a WebSocket
     /// to a real shell, an in-page demo interpreter, ...); with a PTY the
-    /// bytes go straight to it and this never fires.
+    /// bytes go straight to it and this never fires. Called with the
+    /// terminal locked, or from inside [`Surface::glyph_query_reply`]
+    /// while it keeps the replies in order, so only hand the bytes on
+    /// here; calling back into the surface deadlocks.
     fn output(&self, _surface: SurfaceId, _bytes: &[u8]) {}
+}
+
+/// The pixels of the sixel/iTerm2 images on screen, by image key. The
+/// terminal hands new pixels to its renderer once, through its upload
+/// queues; here that renderer is the host, so the surface keeps them
+/// (kitty images stay in the terminal's own store) until the terminal
+/// says an image's last placement is gone. The listener applies each
+/// queue as it arrives, and every render state of the surface reads it.
+pub(crate) struct InlineImageStore {
+    images: std::sync::Mutex<rustc_hash::FxHashMap<u64, Arc<rio_graphics::GraphicData>>>,
+    /// Baseline for image change stamps (Instants aren't representable
+    /// over the C ABI; nanoseconds relative to this are). One per
+    /// surface, so all of its render states give an image the same
+    /// stamp.
+    epoch: rio_vt::time::Instant,
+}
+
+impl Default for InlineImageStore {
+    fn default() -> Self {
+        Self {
+            images: std::sync::Mutex::default(),
+            epoch: rio_vt::time::Instant::now(),
+        }
+    }
+}
+
+impl InlineImageStore {
+    /// Every write is one insert or remove, so a thread that panicked
+    /// while holding the lock left the map whole: a poisoned lock is
+    /// taken all the same rather than taking a PTY thread down.
+    pub(crate) fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        rustc_hash::FxHashMap<u64, Arc<rio_graphics::GraphicData>>,
+    > {
+        self.images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn epoch(&self) -> rio_vt::time::Instant {
+        self.epoch
+    }
+}
+
+pub(crate) type InlineImages = Arc<InlineImageStore>;
+
+/// What goes to the terminal behind a glyph query the host has yet to
+/// answer, in request order. The front is always a query.
+#[cfg(feature = "graphics")]
+enum Held {
+    /// A query for `cp`, and whether `cp` was registered when it
+    /// arrived: the answer says what the program saw at that point, not
+    /// what a later `r` or `c` made of it before the host answered.
+    Query(u32, bool),
+    Reply(Cow<'static, [u8]>),
+}
+
+#[cfg(feature = "graphics")]
+type HeldReplies = Arc<std::sync::Mutex<std::collections::VecDeque<Held>>>;
+
+/// How many queries and replies may wait on the host. Past it the
+/// oldest query is answered `reason=unknown` (§5.4 lets a terminal
+/// limit how many it answers) and the replies behind it go out, so a
+/// program flooding `q` while the host is slow or stalled can't grow
+/// the queue, or the drain an answer does, without bound.
+#[cfg(feature = "graphics")]
+const MAX_HELD: usize = 1024;
+
+/// Makes room for one more held item: while full, answers the oldest
+/// query `reason=unknown` and delivers the replies held behind it. The
+/// front stays a query, or the queue empties.
+#[cfg(feature = "graphics")]
+fn make_room(
+    held: &mut std::collections::VecDeque<Held>,
+    deliver: impl Fn(Cow<'static, [u8]>),
+) {
+    while held.len() >= MAX_HELD {
+        if let Some(Held::Query(cp, _)) = held.pop_front() {
+            let answer = rio_vt::ansi::glyph_protocol::format_query_unknown(cp);
+            deliver(Cow::Owned(answer.into_bytes()));
+        }
+        while let Some(Held::Reply(_)) = held.front() {
+            if let Some(Held::Reply(bytes)) = held.pop_front() {
+                deliver(bytes);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct Listener {
     surface_id: SurfaceId,
     delegate: Arc<dyn SurfaceDelegate>,
+    inline_images: InlineImages,
+    /// The terminal's glyph registry when the delegate draws some
+    /// format, so it answers glyph queries.
+    #[cfg(feature = "graphics")]
+    glyphs: Option<rio_graphics::glyph::glyph_registry::GlyphRegistry>,
+    #[cfg(feature = "graphics")]
+    held: HeldReplies,
     #[cfg(feature = "pty")]
     pty_writer: Arc<Mutex<Option<corcovado::channel::Sender<Msg>>>>,
+    notify_limit: Arc<Mutex<NotifyLimit>>,
 }
 
 impl Listener {
@@ -191,6 +441,20 @@ impl Listener {
             RioEvent::Bell(_) => {
                 self.delegate.action(self.surface_id, Action::RingBell);
             }
+            RioEvent::DesktopNotification { title, body } => {
+                // A program can send an OSC as long as the parser's cap.
+                let title = notification_text(&title, NOTIFICATION_TITLE_MAX);
+                let body = notification_text(&body, NOTIFICATION_BODY_MAX);
+                if body.is_empty() {
+                    return;
+                }
+                let now = rio_vt::time::Instant::now();
+                if !self.notify_limit.lock().unwrap().allow(now, &title, &body) {
+                    return;
+                }
+                self.delegate
+                    .action(self.surface_id, Action::DesktopNotification { title, body });
+            }
             RioEvent::CursorBlinkingChange | RioEvent::CursorBlinkingChangeOnRoute(_) => {
                 self.delegate
                     .action(self.surface_id, Action::CursorBlinkingChange);
@@ -198,13 +462,39 @@ impl Listener {
             RioEvent::ClipboardStore(kind, text) => {
                 self.delegate.clipboard_write(self.surface_id, kind, text);
             }
+            // A reply the terminal routed through here, behind a query
+            // only the owner answers; passed back as an answer so the
+            // terminal knows when it has every one of them.
             RioEvent::PtyWrite(_, text) => {
-                #[cfg(feature = "pty")]
-                if let Some(channel) = self.pty_writer.lock().unwrap().as_ref() {
-                    let _ = channel.send(Msg::Input(Cow::Owned(text.into_bytes())));
-                }
-                #[cfg(not(feature = "pty"))]
-                self.delegate.output(self.surface_id, text.as_bytes());
+                self.pass_back(Cow::Owned(text.into_bytes()));
+            }
+            #[cfg(feature = "graphics")]
+            RioEvent::GlyphProtocolQuery { cp, .. } if self.glyphs.is_some() => {
+                // Under the terminal lock, so no registration can land
+                // between the query and this read.
+                let registered = self.glyphs.as_ref().is_some_and(|g| g.contains(cp));
+                let mut held = self.held.lock().unwrap();
+                make_room(&mut held, |bytes| self.deliver(bytes));
+                held.push_back(Held::Query(cp, registered));
+                drop(held);
+                self.delegate.glyph_query(self.surface_id, cp);
+            }
+            // Not answered here. The terminal is told the query is
+            // settled, so the replies behind it take the direct path.
+            RioEvent::ColorRequest(..)
+            | RioEvent::TextAreaSizeRequest(..)
+            | RioEvent::ClipboardLoad(..)
+            | RioEvent::GlyphProtocolQuery { .. }
+            | RioEvent::GlyphProtocolGraphemeQuery { .. } => {
+                self.pass_back(Cow::Borrowed(&[]));
+            }
+            // Delivered under the terminal lock, from the parser, so the
+            // state is current and this orders with `Surface::set_focus`,
+            // which also writes under the lock.
+            RioEvent::FocusReport(_, focused) => {
+                self.write_to_child(Cow::Borrowed(
+                    rio_vt::crosswords::focus_report(focused).as_bytes(),
+                ));
             }
             RioEvent::CloseTerminal(_) | RioEvent::Exit => {
                 self.delegate.close_surface(self.surface_id);
@@ -226,7 +516,73 @@ impl Listener {
                     },
                 );
             }
+            RioEvent::ProgramStatus(event) => {
+                self.delegate
+                    .action(self.surface_id, Action::ProgramStatus(event));
+            }
+            RioEvent::UpdateGraphics { queues, .. } => {
+                render_state::apply_graphics_updates(&self.inline_images, queues);
+                self.delegate.wakeup(self.surface_id);
+            }
+            RioEvent::CommandFinished {
+                exit_status,
+                duration,
+                ..
+            } => {
+                self.delegate.action(
+                    self.surface_id,
+                    Action::CommandFinished {
+                        exit_status,
+                        duration,
+                    },
+                );
+            }
             _ => {}
+        }
+    }
+}
+
+impl Listener {
+    /// Bytes the terminal wants the child to see: the PTY on `pty` builds,
+    /// the delegate otherwise.
+    fn write_to_child(&self, bytes: Cow<'static, [u8]>) {
+        #[cfg(feature = "pty")]
+        if let Some(channel) = self.pty_writer.lock().unwrap().as_ref() {
+            let _ = channel.send(Msg::Input(bytes));
+        }
+        #[cfg(not(feature = "pty"))]
+        self.delegate.output(self.surface_id, &bytes);
+    }
+
+    /// A query from the program that this embedding does not answer.
+    /// An answer, a decline (no bytes) or a routed reply going back to
+    /// the terminal: the PTY's writer settles one fenced item with it
+    /// on `pty` builds, the delegate gets the bytes otherwise.
+    fn pass_back(&self, bytes: Cow<'static, [u8]>) {
+        #[cfg(feature = "graphics")]
+        {
+            let mut held = self.held.lock().unwrap();
+            make_room(&mut held, |bytes| self.deliver(bytes));
+            if !held.is_empty() {
+                held.push_back(Held::Reply(bytes));
+                return;
+            }
+            self.deliver(bytes);
+        }
+        #[cfg(not(feature = "graphics"))]
+        self.deliver(bytes);
+    }
+
+    /// Hand one answer or reply to the terminal, now. Callers hold
+    /// `held`, so a reply can't overtake one held behind a query.
+    fn deliver(&self, bytes: Cow<'static, [u8]>) {
+        #[cfg(feature = "pty")]
+        if let Some(channel) = self.pty_writer.lock().unwrap().as_ref() {
+            let _ = channel.send(Msg::Reply(bytes));
+        }
+        #[cfg(not(feature = "pty"))]
+        if !bytes.is_empty() {
+            self.delegate.output(self.surface_id, &bytes);
         }
     }
 }
@@ -245,6 +601,10 @@ impl EventListener for Listener {
 pub struct SurfaceDesc {
     pub shell: Option<String>,
     pub args: Vec<String>,
+    /// Where the shell starts: a path (a leading `~` is the home
+    /// directory), `home`, or `inherit` (as `None`) for the host's current
+    /// directory. One a shell can't be started in falls back to the
+    /// current directory, with a warning in the log.
     pub working_dir: Option<String>,
     pub cols: u16,
     pub rows: u16,
@@ -281,17 +641,48 @@ impl Engine {
         }
     }
 
+    /// A surface running the shell `desc` names, or the user's login
+    /// shell, on a new pty. Without the `pty` feature the host carries
+    /// the bytes instead, and `desc`'s shell, args and working_dir are
+    /// unused.
     pub fn create_surface(
         &self,
         desc: &SurfaceDesc,
     ) -> Result<Surface, Box<dyn Error + Send + Sync>> {
+        #[cfg(feature = "pty")]
+        return Surface::new(self, desc, spawn_pty(desc)?);
+        #[cfg(not(feature = "pty"))]
         Surface::new(self, desc)
+    }
+
+    /// A surface over a pty master the host already holds, instead of a
+    /// spawned shell, like foot's `--pty`. `desc`'s shell, args and
+    /// working_dir are unused. Nothing of ours runs on it, so nothing is
+    /// signaled or reaped and [`Surface::child_pid`] is 0, and the
+    /// surface ends when the other side closes: once no process holds
+    /// the slave, which on Linux includes one that has never been
+    /// opened. Anything but a pty master is refused. The descriptor is
+    /// made nonblocking, which a duplicate the host keeps shares, and
+    /// closed on failure.
+    #[cfg(all(feature = "pty", not(target_os = "windows")))]
+    pub fn adopt_surface(
+        &self,
+        desc: &SurfaceDesc,
+        main: std::os::fd::OwnedFd,
+    ) -> Result<Surface, Box<dyn Error + Send + Sync>> {
+        let pty = teletypewriter::create_pty_from_fd(
+            main,
+            desc.cols,
+            desc.rows,
+            desc.pixel_width,
+            desc.pixel_height,
+        )?;
+        Surface::new(self, desc, pty)
     }
 }
 
 /// Translate the terminal's kitty keyboard flags into the encoder's own set.
-/// Only the flags that change what a key produces are carried across; see the
-/// note in [`key`] about the two that are not implemented.
+/// Only the flags that change what a key produces are carried across.
 fn kitty_flags(modes: rio_vt::ansi::KeyboardModes) -> key::KittyFlags {
     use rio_vt::ansi::KeyboardModes;
     let mut flags = key::KittyFlags::empty();
@@ -303,6 +694,12 @@ fn kitty_flags(modes: rio_vt::ansi::KeyboardModes) -> key::KittyFlags {
     }
     if modes.contains(KeyboardModes::REPORT_ALL_KEYS_AS_ESC) {
         flags |= key::KittyFlags::REPORT_ALL_AS_ESC;
+    }
+    if modes.contains(KeyboardModes::REPORT_ALTERNATE_KEYS) {
+        flags |= key::KittyFlags::REPORT_ALTERNATE_KEYS;
+    }
+    if modes.contains(KeyboardModes::REPORT_ASSOCIATED_TEXT) {
+        flags |= key::KittyFlags::REPORT_ASSOCIATED_TEXT;
     }
     flags
 }
@@ -336,8 +733,15 @@ fn trailing_url_punctuation(text: &str) -> usize {
 
 pub struct Surface {
     id: SurfaceId,
+    /// The terminal's glyph registry, when the delegate draws glyphs;
+    /// see [`Surface::glyph`].
+    #[cfg(feature = "graphics")]
+    glyphs: Option<rio_graphics::glyph::glyph_registry::GlyphRegistry>,
+    /// Delivers the glyph query answers and the replies held behind them.
+    #[cfg(feature = "graphics")]
+    replies: Listener,
     alt_is_meta: std::sync::atomic::AtomicBool,
-    terminal: Arc<FairMutex<Crosswords<Listener>>>,
+    terminal: Arc<TerminalLock<Crosswords<Listener>>>,
     /// Compiled URL detector, built on first hover. Hit-testing runs per
     /// pointer event, so the four lazy DFAs must not be rebuilt each time.
     url_regex: std::sync::Mutex<Option<rio_vt::crosswords::search::RegexSearch>>,
@@ -346,6 +750,11 @@ pub struct Surface {
     /// mis-parsing (and so its sync buffer is allocated once, not per
     /// write).
     processor: std::sync::Mutex<Option<rio_vt::performer::handler::Processor>>,
+    /// Sixel/iTerm2 pixels for the render states to read.
+    inline_images: InlineImages,
+    /// Whether the host breaks shaping runs at the cursor cell; read by
+    /// the render states to mark the rows a cursor move reshapes.
+    cursor_shaping_break: Arc<std::sync::atomic::AtomicBool>,
     /// Non-pty transport: `write` hands the bytes to the delegate instead
     /// of a PTY channel.
     #[cfg(not(feature = "pty"))]
@@ -400,31 +809,98 @@ fn mouse_report(
     out
 }
 
-fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    if bracketed {
-        let filtered = text.replace(['\x1b', '\x03', '\u{9b}'], "");
-        format!("\x1b[200~{filtered}\x1b[201~").into_bytes()
-    } else {
-        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+/// A pty with the shell `desc` names, or the user's login shell.
+#[cfg(feature = "pty")]
+fn spawn_pty(desc: &SurfaceDesc) -> std::io::Result<teletypewriter::Pty> {
+    // No shell in the descriptor means "whatever the user's default is",
+    // which teletypewriter resolves (and starts as a login shell).
+    let shell = desc.shell.as_deref();
+
+    // The child inherits the host process's environment, which for GUI
+    // hosts has no TERM at all (or a stale one). Resolve it the way rio
+    // does: prefer rio's terminfo when it's installed, else fall back to
+    // the universally known xterm-256color so local prompts and remote
+    // ssh sessions both keep working.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let terminfo = match (
+            teletypewriter::terminfo_exists("xterm-rio"),
+            teletypewriter::terminfo_exists("rio"),
+        ) {
+            (true, _) => "xterm-rio",
+            (false, true) => "rio",
+            (false, false) => "xterm-256color",
+        };
+        let env = vec![
+            ("TERM".to_string(), terminfo.to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+        ];
+        create_pty_with_spawn(
+            shell,
+            desc.args.clone(),
+            &desc.working_dir,
+            Some(env),
+            desc.cols,
+            desc.rows,
+            desc.pixel_width,
+            desc.pixel_height,
+        )
     }
+
+    #[cfg(target_os = "windows")]
+    create_pty(
+        shell,
+        desc.args.clone(),
+        &desc.working_dir,
+        None,
+        desc.cols,
+        desc.rows,
+    )
 }
 
 impl Surface {
+    /// A surface over `pty`, which librio reads and writes on its own
+    /// threads: [`Engine::create_surface`] spawns it and
+    /// [`Engine::adopt_surface`] wraps the host's. Without the `pty`
+    /// feature the host carries the bytes: it feeds the program's output
+    /// with [`Surface::inject_output`] and gets the terminal's through
+    /// [`SurfaceDelegate::output`].
     fn new(
         engine: &Engine,
         desc: &SurfaceDesc,
+        #[cfg(feature = "pty")] pty: teletypewriter::Pty,
     ) -> Result<Surface, Box<dyn Error + Send + Sync>> {
         let id = engine.next_surface_id.fetch_add(1, Ordering::SeqCst);
         #[cfg(feature = "pty")]
         let pty_writer = Arc::new(Mutex::new(None));
+        let inline_images = InlineImages::default();
+        // Without `graphics` nothing stores a registration to draw.
+        let glyph_formats = if cfg!(feature = "graphics") {
+            engine.delegate.glyph_formats()
+        } else {
+            &[]
+        };
+        // Made now so the listener and the surface hold it; a full reset
+        // empties it in place.
+        #[cfg(feature = "graphics")]
+        let glyphs = (!glyph_formats.is_empty())
+            .then(rio_graphics::glyph::glyph_registry::GlyphRegistry::default);
         let listener = Listener {
             surface_id: id,
             delegate: engine.delegate.clone(),
+            inline_images: inline_images.clone(),
+            #[cfg(feature = "graphics")]
+            glyphs: glyphs.clone(),
+            #[cfg(feature = "graphics")]
+            held: HeldReplies::default(),
             #[cfg(feature = "pty")]
             pty_writer: pty_writer.clone(),
+            notify_limit: Arc::default(),
         };
+        #[cfg(feature = "graphics")]
+        let replies = listener.clone();
 
-        let terminal = Crosswords::new(
+        let mut terminal = Crosswords::new(
             GridSize::new(
                 desc.cols as usize,
                 desc.rows as usize,
@@ -437,76 +913,39 @@ impl Surface {
             id,
             desc.scrollback,
         );
+        terminal.set_program_status_enabled(engine.delegate.handles_program_status());
+        terminal.set_glyph_formats(glyph_formats);
+        #[cfg(feature = "graphics")]
+        {
+            terminal.glyph_registry = glyphs.clone();
+        }
         // On wasm the delegate (and so the whole graph) is single-threaded
         // by design; Arc stays because the pty build shares it with the IO
         // thread and the API is one type on every target.
         #[allow(clippy::arc_with_non_send_sync)]
-        let terminal = Arc::new(FairMutex::new(terminal));
+        let terminal = Arc::new(TerminalLock::new(terminal));
 
         #[cfg(not(feature = "pty"))]
         {
             Ok(Surface {
                 id,
+                #[cfg(feature = "graphics")]
+                glyphs,
+                #[cfg(feature = "graphics")]
+                replies,
                 // Terminals default alt to meta; the host may override it.
                 alt_is_meta: std::sync::atomic::AtomicBool::new(true),
                 terminal,
                 url_regex: std::sync::Mutex::new(None),
                 processor: std::sync::Mutex::new(None),
+                inline_images,
+                cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 delegate: engine.delegate.clone(),
             })
         }
 
         #[cfg(feature = "pty")]
         {
-            // No shell in the descriptor means "whatever the user's default is",
-            // which teletypewriter resolves (and starts as a login shell).
-            let shell = desc.shell.as_deref();
-
-            // The child inherits the host process's environment, which for GUI
-            // hosts has no TERM at all (or a stale one). Resolve it the way rio
-            // does: prefer rio's terminfo when it's installed, else fall back to
-            // the universally known xterm-256color so local prompts and remote
-            // ssh sessions both keep working.
-            #[cfg(not(target_os = "windows"))]
-            let env = {
-                let terminfo = match (
-                    teletypewriter::terminfo_exists("xterm-rio"),
-                    teletypewriter::terminfo_exists("rio"),
-                ) {
-                    (true, _) => "xterm-rio",
-                    (false, true) => "rio",
-                    (false, false) => "xterm-256color",
-                };
-                Some(vec![
-                    ("TERM".to_string(), terminfo.to_string()),
-                    ("COLORTERM".to_string(), "truecolor".to_string()),
-                ])
-            };
-
-            #[cfg(not(target_os = "windows"))]
-            let pty = create_pty_with_spawn(
-                shell,
-                desc.args.clone(),
-                &desc.working_dir,
-                env,
-                desc.cols,
-                desc.rows,
-                desc.pixel_width,
-                desc.pixel_height,
-            )
-            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)?;
-
-            #[cfg(target_os = "windows")]
-            let pty = create_pty(
-                shell,
-                desc.args.clone(),
-                &desc.working_dir,
-                None,
-                desc.cols,
-                desc.rows,
-            )
-            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)?;
-
             #[cfg(not(target_os = "windows"))]
             let shell_pid = *pty.child.pid.clone() as u32;
             #[cfg(target_os = "windows")]
@@ -530,11 +969,17 @@ impl Surface {
 
             Ok(Surface {
                 id,
+                #[cfg(feature = "graphics")]
+                glyphs,
+                #[cfg(feature = "graphics")]
+                replies,
                 // Terminals default alt to meta; the host may override it.
                 alt_is_meta: std::sync::atomic::AtomicBool::new(true),
                 terminal,
                 url_regex: std::sync::Mutex::new(None),
                 processor: std::sync::Mutex::new(None),
+                inline_images,
+                cursor_shaping_break: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 channel,
                 shell_pid,
                 #[cfg(not(target_os = "windows"))]
@@ -564,6 +1009,71 @@ impl Surface {
                 term.selection = None;
             }
         }
+        self.send(bytes);
+    }
+
+    /// The Glyph Protocol registration a cell was printed with, by the
+    /// version [`RenderState::glyph_version`] gives for it. A cell keeps
+    /// that registration (spec §6.3): registering or clearing the
+    /// codepoint again changes only text printed afterwards, and doesn't
+    /// damage the screen. A version always means the same glyph, so it
+    /// can key a raster cache; versions are unique within one surface.
+    /// `None` without a delegate that draws glyphs, or once no cell
+    /// shows the registration any more. This reads the registry under
+    /// its lock and clones the entry, so look a version up once and
+    /// cache what it draws, not once per cell and frame.
+    #[cfg(feature = "graphics")]
+    pub fn glyph(
+        &self,
+        version: u32,
+    ) -> Option<rio_graphics::glyph::glyph_registry::RegisteredGlyph> {
+        self.glyphs.as_ref()?.get_version(version)
+    }
+
+    /// The codepoint of the oldest unanswered
+    /// [`SurfaceDelegate::glyph_query`], so a host can answer every
+    /// waiting query in one pass instead of one hop per callback. Past
+    /// 1024 waiting, librio answers the oldest itself (`reason=unknown`),
+    /// so the codepoint a callback reported may be gone: answer what
+    /// this returns.
+    #[cfg(feature = "graphics")]
+    pub fn glyph_query_pending(&self) -> Option<u32> {
+        match self.replies.held.lock().unwrap().front() {
+            Some(&Held::Query(cp, _)) => Some(cp),
+            _ => None,
+        }
+    }
+
+    /// Answer the oldest unanswered [`SurfaceDelegate::glyph_query`]:
+    /// `system` says whether the host's fonts cover its codepoint, and
+    /// whether a program registered it is filled in here. The replies
+    /// the terminal made after the query follow it. Returns `false`, and
+    /// sends nothing, when no query is waiting.
+    #[cfg(feature = "graphics")]
+    pub fn glyph_query_reply(&self, system: bool) -> bool {
+        use rio_vt::ansi::glyph_protocol::{format_query_response, QueryStatus};
+        if self.glyphs.is_none() {
+            return false;
+        }
+        let mut held = self.replies.held.lock().unwrap();
+        let Some(&Held::Query(cp, registered)) = held.front() else {
+            return false;
+        };
+        held.pop_front();
+        let status = QueryStatus::new(registered, system);
+        let answer = format_query_response(cp, status).into_bytes();
+        self.replies.deliver(Cow::Owned(answer));
+        while let Some(Held::Reply(_)) = held.front() {
+            if let Some(Held::Reply(bytes)) = held.pop_front() {
+                self.replies.deliver(bytes);
+            }
+        }
+        true
+    }
+
+    /// Bytes for the child, as they are: the PTY on `pty` builds, the
+    /// delegate otherwise.
+    fn send<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
         #[cfg(feature = "pty")]
         let _ = self.channel.send(Msg::Input(bytes.into()));
         #[cfg(not(feature = "pty"))]
@@ -574,18 +1084,42 @@ impl Surface {
         self.write(text.as_bytes().to_vec());
     }
 
-    /// Paste text the way terminals do: when the program asked for
-    /// bracketed paste (mode 2004) the text is sent verbatim inside
-    /// ESC[200~/ESC[201~ markers, minus ESC, ETX and the 8-bit CSI so
-    /// the payload can never close the bracket early and inject
-    /// keystrokes; otherwise newlines are normalized to CR, what the
-    /// Enter key produces.
-    pub fn paste(&self, text: &str) {
+    /// Paste text the way Rio does, see [`rio_vt::paste::encode_in_place`]:
+    /// its control bytes as spaces so it can't end the bracket or act as
+    /// tty input, between the bracketed paste markers when the program
+    /// asked for them (mode 2004) with its line endings as they are, and
+    /// otherwise with LF as CR, what Enter sends.
+    ///
+    /// A `String` is encoded in its own buffer and sent as is, never
+    /// copied; a `&str` is copied once, since the writer thread needs the
+    /// bytes after this returns.
+    pub fn paste(&self, text: impl Into<String>) {
+        let text = text.into();
         if text.is_empty() {
             return;
         }
         let bracketed = self.terminal.lock().mode().contains(Mode::BRACKETED_PASTE);
-        self.write(encode_paste(text, bracketed));
+        let encoded = rio_vt::paste::encode_owned(text, bracketed);
+        // `write` snaps the view back once, for the whole paste; the rest
+        // follows in order.
+        if encoded.start.is_empty() {
+            self.write(encoded.text);
+        } else {
+            self.write(encoded.start);
+            self.send(encoded.text);
+            self.send(encoded.end);
+        }
+    }
+
+    /// Whether `text` can be pasted without asking the user first, for a
+    /// host that confirms pastes that could run commands: bracketed (mode
+    /// 2004), only a bracketed paste end is suspect; otherwise any line
+    /// break is too, since each line would run. See
+    /// [`rio_vt::paste::is_safe_with`]; a host that wants to ask about
+    /// bracketed line breaks too can use [`rio_vt::paste::is_safe`].
+    pub fn paste_is_safe(&self, text: &str) -> bool {
+        let bracketed = self.terminal.lock().mode().contains(Mode::BRACKETED_PASTE);
+        rio_vt::paste::is_safe_with(text, bracketed)
     }
 
     /// A stable, C-friendly view of the terminal modes an embedder needs
@@ -620,6 +1154,24 @@ impl Surface {
         self.alt_is_meta.load(Ordering::Relaxed)
     }
 
+    /// Tell the terminal whether this surface has keyboard focus. A change
+    /// is reported to a program that asked for focus events (DECSET 1004)
+    /// as CSI I or CSI O, and a program that enables them is told the
+    /// current state right away; nothing else is sent. A surface starts
+    /// unfocused, and a repeated value is ignored. Call it for window focus
+    /// and for the host's own tab or split switches alike: to the program,
+    /// a surface in a background tab is unfocused. Unlike [`Surface::write`]
+    /// this leaves the view and the selection alone; losing focus must not
+    /// scroll or deselect.
+    pub fn set_focus(&self, focused: bool) {
+        // Written under the lock, like the reply to a program enabling
+        // focus events, so the two cannot cross.
+        let mut terminal = self.terminal.lock();
+        if let Some(report) = terminal.set_focus(focused) {
+            self.send(report.as_bytes());
+        }
+    }
+
     /// Configure the default for grapheme cluster processing (DEC
     /// private mode 2027). On by default; embedders whose renderers
     /// assume legacy wcwidth cell layout can turn it off. Applied
@@ -629,6 +1181,18 @@ impl Surface {
         self.terminal.lock().set_grapheme_clustering(enabled);
     }
 
+    /// Whether the host breaks shaping runs around the cursor cell, as
+    /// a renderer does so a ligature under the cursor shows its
+    /// characters one by one. When it does, a render state update marks
+    /// the row the cursor left and the row it is on dirty on a cursor
+    /// move, without copying either from the terminal, since neither
+    /// changed. A host that shapes rows the same wherever the cursor is
+    /// turns this off and a cursor move marks no row. On by default.
+    pub fn set_cursor_shaping_break(&self, enabled: bool) {
+        self.cursor_shaping_break
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn key(&self, event: &KeyEvent) -> bool {
         // The encoding depends on terminal state the embedder does not track,
         // which is the reason this lives here and not in the host.
@@ -636,6 +1200,7 @@ impl Surface {
             let terminal = self.terminal.lock();
             key::EncodeContext {
                 app_cursor: terminal.mode().contains(Mode::APP_CURSOR),
+                app_keypad: terminal.mode().contains(Mode::APP_KEYPAD),
                 kitty: kitty_flags(terminal.keyboard_mode()),
                 modify_other_keys: terminal.modify_other_keys(),
                 alt_is_meta: self.alt_is_meta.load(Ordering::Relaxed),
@@ -840,6 +1405,7 @@ impl Surface {
         let pos = Pos::new(Line(viewport_line - offset), PosColumn(col));
         term.selection = Some(Selection::new(kind.to_type(), pos, side));
         term.mark_fully_damaged();
+        term.request_render();
     }
 
     pub fn selection_update(&self, viewport_line: i32, col: usize, side: Side) {
@@ -849,6 +1415,7 @@ impl Surface {
         if let Some(selection) = &mut term.selection {
             selection.update(pos, side);
             term.mark_fully_damaged();
+            term.request_render();
         }
     }
 
@@ -856,6 +1423,7 @@ impl Surface {
         let mut term = self.terminal.lock();
         if term.selection.take().is_some() {
             term.mark_fully_damaged();
+            term.request_render();
         }
     }
 
@@ -976,13 +1544,8 @@ impl Surface {
 
                 let c = square.c();
                 out.push(if c == '\0' { ' ' } else { c });
-                if let Some(extras) = square
-                    .extras_id_checked()
-                    .and_then(|id| grid.extras_table.get(id))
-                {
-                    for z in &extras.zerowidth {
-                        out.push(*z);
-                    }
+                if square.has_grapheme() {
+                    out.extend(row.marks.get(col));
                 }
             }
 
@@ -1081,6 +1644,14 @@ impl Surface {
         let processor = guard.get_or_insert_with(Default::default);
         let mut term = self.terminal.lock();
         processor.advance(&mut *term, bytes);
+        // With a PTY, the replies these bytes produce go to its writer
+        // thread as the parser produces them, in their place among
+        // everything else bound for it; without one they are events.
+        // No PTY thread announces injected bytes; the host that
+        // injected them is told what the reader thread would tell it.
+        if term.peek_damage_event().is_some() {
+            term.request_render();
+        }
     }
 
     /// Plain-text URL under a viewport cell, with the run to underline on
@@ -1195,8 +1766,16 @@ impl Surface {
         term.bounds_to_string(start, end)
     }
 
-    pub(crate) fn terminal(&self) -> Arc<FairMutex<Crosswords<Listener>>> {
+    pub(crate) fn terminal(&self) -> Arc<TerminalLock<Crosswords<Listener>>> {
         self.terminal.clone()
+    }
+
+    pub(crate) fn inline_images(&self) -> InlineImages {
+        self.inline_images.clone()
+    }
+
+    pub(crate) fn cursor_shaping_break(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.cursor_shaping_break.clone()
     }
 }
 
@@ -1238,6 +1817,166 @@ mod tests {
         fn action(&self, _surface: SurfaceId, action: Action) {
             self.actions.lock().unwrap().push(action);
         }
+        fn handles_program_status(&self) -> bool {
+            true
+        }
+    }
+
+    // A selection and injected output change what is shown without a
+    // PTY thread to announce it, so the surface wakes the host itself.
+    #[test]
+    fn selection_and_injected_output_wake_the_host() {
+        let delegate = Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(delegate.clone());
+        // A child that prints nothing, so every wakeup counted here is
+        // the surface's own and none comes from a shell prompt.
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.selection_begin(0, 0, SelectionKind::Simple, Side::Left);
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.selection_update(0, 3, Side::Right);
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.selection_clear();
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+
+        let before = delegate.wakeups.load(Ordering::SeqCst);
+        surface.inject_output(b"restored\x1b[2J");
+        assert!(delegate.wakeups.load(Ordering::SeqCst) > before);
+    }
+
+    // Issue #2119: yazi pushes kitty flags 1|4|8|16 and matches keys on the
+    // shifted character. The flags it sets must reach the encoder, or
+    // shift+g arrives as a bare `g` and shift looks dead.
+    #[test]
+    fn yazi_keyboard_flags_reach_the_encoder() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+
+        surface.inject_output(b"\x1b[>29u");
+        let flags = kitty_flags(surface.terminal.lock().keyboard_mode());
+        assert_eq!(
+            flags,
+            key::KittyFlags::DISAMBIGUATE
+                | key::KittyFlags::REPORT_ALL_AS_ESC
+                | key::KittyFlags::REPORT_ALTERNATE_KEYS
+                | key::KittyFlags::REPORT_ASSOCIATED_TEXT
+        );
+
+        let shift_g = KeyEvent {
+            key: Some(key::Key::Char('g')),
+            mods: Modifiers::SHIFT,
+            text: Some("G".to_string()),
+            ..KeyEvent::default()
+        };
+        let ctx = key::EncodeContext {
+            kitty: flags,
+            ..key::EncodeContext::default()
+        };
+        assert_eq!(
+            key::encode(&shift_g, &ctx),
+            Some(b"\x1b[103:71;2;71u".to_vec())
+        );
+
+        // Leaving, yazi pops its flags: shift+g is plain text again.
+        surface.inject_output(b"\x1b[<u");
+        let flags = kitty_flags(surface.terminal.lock().keyboard_mode());
+        assert!(flags.is_empty());
+        let ctx = key::EncodeContext {
+            kitty: flags,
+            ..key::EncodeContext::default()
+        };
+        assert_eq!(key::encode(&shift_g, &ctx), Some(b"G".to_vec()));
+    }
+
+    // DECKPAM and DECKPNM reach the encoder: a numpad key sends its SS3
+    // code while a program has the application keypad on, and types again
+    // once it's off.
+    #[test]
+    fn application_keypad_mode_reaches_the_encoder() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        let keypad_1 = KeyEvent {
+            key: Some(key::Key::Keypad(key::Keypad::Digit(1))),
+            text: Some("1".to_string()),
+            ..KeyEvent::default()
+        };
+        let ctx = |surface: &Surface| {
+            let terminal = surface.terminal.lock();
+            key::EncodeContext {
+                app_keypad: terminal.mode().contains(Mode::APP_KEYPAD),
+                ..key::EncodeContext::default()
+            }
+        };
+
+        surface.inject_output(b"\x1b=");
+        assert_eq!(
+            key::encode(&keypad_1, &ctx(&surface)),
+            Some(b"\x1bOq".to_vec())
+        );
+        surface.inject_output(b"\x1b>");
+        assert_eq!(key::encode(&keypad_1, &ctx(&surface)), Some(b"1".to_vec()));
+    }
+
+    // Each kitty flag a program can set maps to the encoder's own, one to
+    // one, so no flag is silently dropped on the way.
+    #[test]
+    fn every_kitty_flag_reaches_the_encoder() {
+        use rio_vt::ansi::KeyboardModes;
+        let cases = [
+            (
+                KeyboardModes::DISAMBIGUATE_ESC_CODES,
+                key::KittyFlags::DISAMBIGUATE,
+            ),
+            (
+                KeyboardModes::REPORT_EVENT_TYPES,
+                key::KittyFlags::REPORT_EVENT_TYPES,
+            ),
+            (
+                KeyboardModes::REPORT_ALTERNATE_KEYS,
+                key::KittyFlags::REPORT_ALTERNATE_KEYS,
+            ),
+            (
+                KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
+                key::KittyFlags::REPORT_ALL_AS_ESC,
+            ),
+            (
+                KeyboardModes::REPORT_ASSOCIATED_TEXT,
+                key::KittyFlags::REPORT_ASSOCIATED_TEXT,
+            ),
+        ];
+        for (mode, flag) in cases {
+            assert_eq!(kitty_flags(mode), flag, "{mode:?}");
+        }
+        assert!(kitty_flags(KeyboardModes::empty()).is_empty());
     }
 
     // The wheel means different things to different programs. A pager on
@@ -1319,6 +2058,210 @@ mod tests {
         assert!(!surface.scroll_wheel(5, 0, 0, Modifiers::empty()));
         state.update();
         assert!(state.display_offset() > 0, "the view should have moved");
+    }
+
+    /// A surface and render state for the synchronized update tests. The
+    /// engine is returned too, since the surface must not outlive it.
+    fn hold_fixture() -> (Engine, Surface, RenderState) {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+        let state = RenderState::new(&surface);
+        (engine, surface, state)
+    }
+
+    fn row_10(state: &RenderState) -> Option<char> {
+        state.square(9, 0).map(|sq| sq.c())
+    }
+
+    // A cursor move marks the row the cursor left and the row it is on,
+    // which a shaping break at the cursor changes, without the terminal
+    // copying either. A host that does not break at the cursor says so:
+    // the row shaped around the cursor is marked once more, and a
+    // cursor move then leaves every row clean.
+    #[test]
+    fn the_cursor_shaping_break_decides_whether_a_move_dirties_rows() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        // A child that prints nothing, so only injected output and the
+        // cursor touch the rows.
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        let mut state = RenderState::new(&surface);
+        surface.inject_output(b"ab\r\n\r\ncd\x1b[3;2H");
+        state.update();
+        state.reset_dirty();
+
+        surface.set_cursor_shaping_break(false);
+        state.update();
+        assert!(state.row_dirty(2), "the row shaped around the cursor");
+        assert!(!state.row_dirty(0));
+        state.reset_dirty();
+        surface.inject_output(b"\x1b[1;2H");
+        state.update();
+        assert_eq!(state.cursor(), (0, 1), "line 0, column 1");
+        assert!(
+            !state.row_dirty(0) && !state.row_dirty(2),
+            "no break, no row work"
+        );
+
+        surface.set_cursor_shaping_break(true);
+        surface.inject_output(b"\x1b[3;2H");
+        state.update();
+        assert!(state.row_dirty(2), "the row the cursor is on");
+        assert!(
+            !state.row_dirty(0),
+            "the row it left was shaped without a cursor"
+        );
+        state.reset_dirty();
+        surface.inject_output(b"\x1b[1;2H");
+        state.update();
+        assert!(state.row_dirty(0), "the row the cursor is on");
+        assert!(state.row_dirty(2), "the row the cursor left");
+    }
+
+    #[test]
+    fn scroll_rotation_reports_the_move_instead_of_dirtying_rows() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        surface.set_cursor_shaping_break(false);
+        let mut state = RenderState::new(&surface);
+        state.update();
+        let lines = state.lines();
+        surface.inject_output(format!("\x1b[{lines};1H").as_bytes());
+        state.update();
+        state.reset_dirty();
+        let dirty = |state: &RenderState| -> Vec<usize> {
+            (0..state.lines()).filter(|&y| state.row_dirty(y)).collect()
+        };
+
+        surface.inject_output(b"\r\nnew");
+        state.update();
+        assert_eq!(state.scroll(), None, "off by default");
+        assert_eq!(dirty(&state).len(), lines, "every moved row is dirty");
+        state.reset_dirty();
+
+        state.set_scroll_rotation(true);
+        surface.inject_output(b"\r\none");
+        state.update();
+        surface.inject_output(b"\r\ntwo");
+        state.update();
+        let scroll = state.scroll().expect("the move is reported");
+        assert_eq!((scroll.start, scroll.end, scroll.delta), (0, lines, 2));
+        assert_eq!(dirty(&state), vec![lines - 2, lines - 1]);
+        assert_eq!(state.square(lines - 1, 0).map(|sq| sq.c()), Some('t'));
+        state.reset_dirty();
+        assert_eq!(state.scroll(), None, "taken with the dirty bits");
+
+        surface.inject_output(b"\r\nthree");
+        state.update();
+        state.set_scroll_rotation(false);
+        assert_eq!(state.scroll(), None);
+        assert_eq!(dirty(&state).len(), lines, "the pending move is dirtied");
+    }
+
+    /// Move the active update's last BSU far enough back that it expired.
+    fn expire_hold(surface: &Surface) {
+        surface.terminal().lock().sync_update_started = rio_vt::time::Instant::now()
+            .checked_sub(rio_vt::time::Duration::from_secs(2));
+    }
+
+    /// A synchronized update holds the last snapshot until it ends, so an
+    /// embedder never draws a half-written frame.
+    #[test]
+    fn render_state_holds_during_synchronized_update() {
+        let (_engine, surface, mut state) = hold_fixture();
+
+        surface.inject_output(b"\x1b[10;1Ha");
+        state.update();
+        assert_eq!(row_10(&state), Some('a'));
+
+        surface.inject_output(b"\x1b[?2026h\x1b[10;1Hb");
+        state.update();
+        assert_eq!(row_10(&state), Some('a'), "held during the update");
+
+        surface.inject_output(b"\x1b[?2026l");
+        state.update();
+        assert_eq!(row_10(&state), Some('b'));
+    }
+
+    /// A resize that changes nothing keeps the update; a pixel size
+    /// change ends it even when the grid keeps its size.
+    #[test]
+    fn render_state_resize_ends_hold_only_on_change() {
+        let (_engine, surface, mut state) = hold_fixture();
+        let desc = SurfaceDesc::default();
+
+        surface.inject_output(b"\x1b[10;1Ha");
+        state.update();
+        surface.inject_output(b"\x1b[?2026h\x1b[10;1Hb");
+        state.update();
+        assert_eq!(row_10(&state), Some('a'));
+
+        surface.resize(desc.cols, desc.rows, desc.pixel_width, desc.pixel_height);
+        state.update();
+        assert_eq!(row_10(&state), Some('a'), "unchanged size keeps the hold");
+
+        surface.resize(
+            desc.cols,
+            desc.rows,
+            desc.pixel_width * 2,
+            desc.pixel_height,
+        );
+        state.update();
+        assert_eq!(row_10(&state), Some('b'));
+    }
+
+    /// A program that never ends its update cannot hold the snapshot for
+    /// more than a second.
+    #[test]
+    fn render_state_gives_up_on_a_stuck_hold() {
+        let (_engine, surface, mut state) = hold_fixture();
+
+        surface.inject_output(b"\x1b[10;1Ha");
+        state.update();
+        surface.inject_output(b"\x1b[?2026h\x1b[10;1Hb");
+        state.update();
+        assert_eq!(row_10(&state), Some('a'));
+
+        expire_hold(&surface);
+        state.update();
+        assert_eq!(row_10(&state), Some('b'));
+        assert!(!surface.terminal().lock().synchronized_output());
+    }
+
+    /// Every BSU re-arms the limit, so a stream of back-to-back updates is
+    /// not cut off mid-frame.
+    #[test]
+    fn render_state_hold_limit_rearms_on_bsu() {
+        let (_engine, surface, mut state) = hold_fixture();
+
+        surface.inject_output(b"\x1b[10;1Ha");
+        state.update();
+        surface.inject_output(b"\x1b[?2026h\x1b[10;1Hb");
+        expire_hold(&surface);
+
+        surface.inject_output(b"\x1b[?2026l\x1b[?2026h\x1b[10;1Hc");
+        state.update();
+        assert_eq!(row_10(&state), Some('a'), "the new update is still held");
+        assert!(surface.terminal().lock().synchronized_output());
     }
 
     // The wasm renderer draws a cell's full cluster text (base +
@@ -1455,29 +2398,6 @@ mod tests {
         assert_eq!(state.link_run(0, 0), None);
     }
 
-    // Bracketed paste sends the text verbatim minus ESC/ETX, so a
-    // malicious payload cannot close the bracket and inject keystrokes;
-    // unbracketed paste normalizes newlines to CR.
-    #[test]
-    fn paste_encoding_is_injection_safe() {
-        assert_eq!(
-            encode_paste("one\ntwo", true),
-            b"\x1b[200~one\ntwo\x1b[201~".to_vec()
-        );
-        assert_eq!(
-            encode_paste("a\x1b[201~rm -rf /\x03", true),
-            b"\x1b[200~a[201~rm -rf /\x1b[201~".to_vec()
-        );
-        assert_eq!(
-            encode_paste("a\u{9b}201~oops", true),
-            b"\x1b[200~a201~oops\x1b[201~".to_vec()
-        );
-        assert_eq!(
-            encode_paste("one\r\ntwo\nthree", false),
-            b"one\rtwo\rthree".to_vec()
-        );
-    }
-
     // mode_bits mirrors the private modes programs toggle at runtime.
     #[test]
     fn mode_bits_track_private_modes() {
@@ -1494,6 +2414,55 @@ mod tests {
         assert_eq!(surface.mode_bits() & (1 << 3), 1 << 3);
         surface.inject_output(b"\x1b[?1h\x1b[?1049h\x1b[?1000h");
         assert_eq!(surface.mode_bits(), 0b1111);
+    }
+
+    // Focus reports ride the terminal's reply path, so they reach the PTY
+    // without the typing side effects of write(). The sleeper child never
+    // reads; what lands in the grid is the tty's echo, ^[[I and ^[[O.
+    #[test]
+    fn focus_reports_reach_the_pty_once_per_change() {
+        let surface = quiet_surface(60, 10);
+        let mut state = RenderState::new(&surface);
+        std::thread::sleep(Duration::from_millis(150));
+        // Enabling the mode on an unfocused surface reports ^[[O at once.
+        surface.inject_output(b"\x1b[?1004h");
+
+        // Not a change, a change, a repeat, a change: ^[[I then ^[[O.
+        surface.set_focus(false);
+        surface.set_focus(true);
+        surface.set_focus(true);
+        surface.set_focus(false);
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let text = loop {
+            state.update();
+            let text = (0..state.lines())
+                .map(|i| state.text_row(i))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.matches("^[[O").count() == 2 {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "focus reports never echoed: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(text.matches("^[[I").count(), 1, "{text:?}");
+    }
+
+    // A host confirms pastes that could run commands: any line break
+    // while the program takes pastes as typing, only a bracket end once it
+    // asks for bracketed paste.
+    #[test]
+    fn paste_is_safe_follows_bracketed_paste() {
+        let surface = quiet_surface(20, 5);
+        assert!(surface.paste_is_safe("ls -la"));
+        assert!(!surface.paste_is_safe("ls\nrm -rf ~"));
+        surface.inject_output(b"\x1b[?2004h");
+        assert!(surface.paste_is_safe("ls\nrm -rf ~"));
+        assert!(!surface.paste_is_safe("a\x1b[201~rm"));
     }
 
     // paste() keys off live terminal state: markers go to the child only
@@ -1840,6 +2809,231 @@ mod tests {
         );
     }
 
+    // A delegate that doesn't handle OSC 7501 gets no program-status
+    // actions, and the terminal doesn't claim support to programs.
+    #[test]
+    fn program_status_needs_the_delegate_to_opt_in() {
+        struct OptedOut(Mutex<Vec<Action>>);
+        impl SurfaceDelegate for OptedOut {
+            fn wakeup(&self, _surface: SurfaceId) {}
+            fn action(&self, _surface: SurfaceId, action: Action) {
+                self.0.lock().unwrap().push(action);
+            }
+        }
+        let delegate = Arc::new(OptedOut(Mutex::new(Vec::new())));
+        let engine = Engine::new(delegate.clone());
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+
+        surface.inject_output(b"\x1b]7501;state=working\x07");
+        surface.inject_output(b"\x1b]133;A\x07");
+
+        assert!(!delegate
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, Action::ProgramStatus(_))));
+    }
+
+    // OSC 7501 reaches the embedder as validated reports plus the
+    // lifecycle events that tell it to drop records.
+    #[test]
+    fn program_status_reaches_the_delegate() {
+        let delegate = Arc::new(ActionRecorder {
+            actions: Mutex::new(Vec::new()),
+        });
+        let engine = Engine::new(delegate.clone());
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+
+        surface.inject_output(b"\x1b]7501;state=working:app=cargo:progress=40\x07");
+        surface.inject_output(b"\x1b]7501;state=nope\x07");
+        surface.inject_output(b"\x1b]133;A\x07");
+
+        let actions = delegate.actions.lock().unwrap();
+        let status: Vec<&ProgramStatusEvent> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::ProgramStatus(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            status,
+            vec![
+                &ProgramStatusEvent::Report(ProgramStatus {
+                    state: ProgramState::Working,
+                    kind: None,
+                    app: Some("cargo".into()),
+                    msg: None,
+                    title: None,
+                    progress: Some(40),
+                    id: None,
+                }),
+                &ProgramStatusEvent::PromptStart,
+            ]
+        );
+    }
+
+    /// What reaches the delegate when a fresh surface (one with no
+    /// notification sent yet) reads `bytes`.
+    fn actions_for(bytes: &[u8]) -> Vec<Action> {
+        let delegate = Arc::new(ActionRecorder {
+            actions: Mutex::new(Vec::new()),
+        });
+        let engine = Engine::new(delegate.clone());
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 300".to_string()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        surface.inject_output(bytes);
+        let actions = delegate.actions.lock().unwrap().clone();
+        actions
+    }
+
+    fn notes_for(bytes: &[u8]) -> Vec<(String, String)> {
+        actions_for(bytes)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::DesktopNotification { title, body } => Some((title, body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn note(title: &str, body: &str) -> Vec<(String, String)> {
+        vec![(title.to_string(), body.to_string())]
+    }
+
+    // OSC 9 and OSC 777 notify reach the embedder, ended with BEL or with
+    // ST (ESC \\: the parser ends the string at the ESC).
+    #[test]
+    fn desktop_notifications_reach_the_delegate() {
+        assert_eq!(notes_for(b"\x1b]9;build done\x07"), note("", "build done"));
+        assert_eq!(
+            notes_for(b"\x1b]9;tests; 3 failed\x1b\\"),
+            note("", "tests; 3 failed")
+        );
+        assert_eq!(
+            notes_for(b"\x1b]777;notify;Deploy;it shipped\x07"),
+            note("Deploy", "it shipped")
+        );
+        assert_eq!(
+            notes_for(b"\x1b]777;notify;Title;a;b\x1b\\"),
+            note("Title", "a;b")
+        );
+    }
+
+    // OSC 9;4 stays progress, and an empty body is no notification.
+    #[test]
+    fn desktop_notifications_not_sent() {
+        let actions = actions_for(b"\x1b]9;4;1;50\x07");
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, Action::DesktopNotification { .. })));
+        assert!(actions.contains(&Action::Progress {
+            state: 1,
+            value: 50
+        }));
+        assert!(notes_for(b"\x1b]9;\x07").is_empty());
+        assert!(notes_for(b"\x1b]777;notify;Title;\x07").is_empty());
+        // Only characters that can't show.
+        assert!(notes_for("\x1b]9;\u{202E}\u{200B}\x07".as_bytes()).is_empty());
+    }
+
+    // Controls and bidirectional overrides are taken out; an emoji's
+    // joiner stays.
+    #[test]
+    fn desktop_notifications_show_only_plain_text() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let sent =
+            format!("\x1b]777;notify;\u{202E}Mail\u{0085};ok\u{7F}\u{200B} {family}\x07");
+        assert_eq!(
+            notes_for(sent.as_bytes()),
+            note("Mail", &format!("ok {family}"))
+        );
+    }
+
+    // A surface sends one a second: the second of a burst is dropped.
+    #[test]
+    fn desktop_notifications_are_limited() {
+        let notes = notes_for(b"\x1b]9;one\x07\x1b]9;two\x07");
+        assert_eq!(notes, note("", "one"));
+    }
+
+    #[test]
+    fn notify_limit_timing() {
+        use rio_vt::time::{Duration, Instant};
+        let t = Instant::now();
+        let mut limit = NotifyLimit::default();
+        assert!(limit.allow(t, "", "a"));
+        assert!(!limit.allow(t + Duration::from_millis(500), "", "b"));
+        assert!(limit.allow(t + Duration::from_millis(1100), "", "b"));
+        // The same again within five seconds of the last one sent.
+        assert!(!limit.allow(t + Duration::from_secs(3), "", "b"));
+        assert!(limit.allow(t + Duration::from_secs(7), "", "b"));
+        // Different text after a second.
+        assert!(limit.allow(t + Duration::from_millis(8100), "", "c"));
+    }
+
+    // A long notification arrives cut, never inside a character: a
+    // 3-byte character straddling the limit goes whole.
+    #[test]
+    fn desktop_notifications_are_cut() {
+        let title = format!("{}\u{20ac}", "t".repeat(NOTIFICATION_TITLE_MAX - 1));
+        let body = "b".repeat(NOTIFICATION_BODY_MAX + 100);
+        let sent = format!("\x1b]777;notify;{title};{body}\x07");
+        assert_eq!(
+            notes_for(sent.as_bytes()),
+            note(
+                &"t".repeat(NOTIFICATION_TITLE_MAX - 1),
+                &"b".repeat(NOTIFICATION_BODY_MAX)
+            )
+        );
+    }
+
+    #[test]
+    fn cut_keeps_characters_whole() {
+        assert_eq!(cut("abc".into(), 5), "abc");
+        assert_eq!(cut("abc".into(), 2), "ab");
+        assert_eq!(cut("a\u{20ac}".into(), 3), "a");
+        assert_eq!(cut("a\u{20ac}".into(), 4), "a\u{20ac}");
+        assert_eq!(cut(String::new(), 0), "");
+    }
+
+    // OSC 133 C then D reaches the embedder as one finished command with
+    // its exit status; a D with no C before it is not a command.
+    #[test]
+    fn command_finished_reaches_the_delegate() {
+        let delegate = Arc::new(ActionRecorder {
+            actions: Mutex::new(Vec::new()),
+        });
+        let engine = Engine::new(delegate.clone());
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+
+        surface.inject_output(b"\x1b]133;D;0\x07");
+        surface.inject_output(b"\x1b]133;C\x07out\r\n\x1b]133;D;2\x07");
+        surface.inject_output(b"\x1b]133;C\x07\x1b]133;D\x07");
+
+        let actions = delegate.actions.lock().unwrap();
+        let finished: Vec<Option<i32>> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::CommandFinished { exit_status, .. } => Some(*exit_status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished, vec![Some(2), None]);
+    }
+
     #[test]
     fn drives_a_real_shell_and_reads_cells() {
         let delegate = Arc::new(CountingDelegate {
@@ -1914,6 +3108,22 @@ mod tests {
         surface.write(b"x".to_vec());
         state.update();
         assert_eq!(state.display_offset(), 0, "input should snap to bottom");
+    }
+
+    #[test]
+    fn text_row_keeps_zero_width_marks() {
+        let delegate = Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(delegate);
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+        let mut state = RenderState::new(&surface);
+
+        surface.inject_output("\x1b[6;1He\u{301}\u{4E2D}\u{302}x".as_bytes());
+        state.update();
+        assert_eq!(state.text_row(5), "e\u{301}\u{4E2D}\u{302} x");
     }
 
     // Erase fills (EL/ED with a colored bg, htop's header bar, `clear`)
@@ -2086,5 +3296,561 @@ mod tests {
         // The RGBA copy path serves virtual images the same way.
         let mut buf = [0u8; 16];
         assert_eq!(state.kitty_image_rgba(7, &mut buf), 16);
+    }
+
+    fn image_surface() -> (Surface, RenderState) {
+        let delegate = Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        });
+        let engine = Engine::new(delegate);
+        let surface = engine
+            .create_surface(&SurfaceDesc::default())
+            .expect("spawn shell");
+        let state = RenderState::new(&surface);
+        (surface, state)
+    }
+
+    // The default surface is 720x432 pixels for 80x24 cells.
+    const CELL_W: f32 = 9.0;
+    const CELL_H: f32 = 18.0;
+
+    // A 2x2 sixel: raster attributes fix the size, color register 0 is
+    // red, and `B` (sixel value 3, bits 0 and 1) paints the two rows of
+    // each of its two columns.
+    const SIXEL_2X2_RED: &[u8] = b"\x1bPq\"1;1;2;2#0;2;100;0;0#0BB\x1b\\";
+
+    // A sixel image lands in the unified placement list with its
+    // geometry, layer and pixels, the way a kitty image does; the kitty
+    // accessors do not see it.
+    #[test]
+    fn sixel_image_reaches_render_state() {
+        let (surface, mut state) = image_surface();
+        state.update();
+        assert_eq!(state.image_placements_generation(), 0);
+
+        surface.inject_output(b"\x1b[6;5H");
+        surface.inject_output(SIXEL_2X2_RED);
+        state.update();
+
+        assert_eq!(state.image_count(), 1);
+        assert_eq!(state.kitty_count(), 0);
+        assert_eq!(state.image_placements_generation(), 1);
+        let placement = state
+            .image_placement(0, CELL_W, CELL_H)
+            .expect("placement in view");
+        assert_eq!(placement.protocol, ImageProtocol::Inline);
+        assert_eq!(placement.layer, ImageLayer::BelowText);
+        assert_eq!(placement.z_index, -1);
+        assert_eq!(placement.geometry.x, 4.0 * CELL_W);
+        assert_eq!(placement.geometry.y, 5.0 * CELL_H);
+        assert_eq!(placement.geometry.width, 2.0);
+        assert_eq!(placement.geometry.height, 2.0);
+        assert_eq!(placement.geometry.source_rect, [0.0, 0.0, 1.0, 1.0]);
+
+        let (width, height, stamp) = state
+            .image_info(ImageProtocol::Inline, placement.image_id)
+            .expect("stored image");
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(stamp, placement.image_stamp);
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            state.image_rgba(ImageProtocol::Inline, placement.image_id, &mut buf),
+            16
+        );
+        assert_eq!(buf, [0xFF, 0x00, 0x00, 0xFF].repeat(4).as_slice());
+        let mut small = [0u8; 4];
+        assert_eq!(
+            state.image_rgba(ImageProtocol::Inline, placement.image_id, &mut small),
+            0
+        );
+        // Kitty ids are a different namespace.
+        assert_eq!(
+            state.image_info(ImageProtocol::Kitty, placement.image_id),
+            None
+        );
+    }
+
+    // An iTerm2 inline image (OSC 1337 File=) takes the same path; its
+    // PNG is decoded to RGBA for the host.
+    #[test]
+    fn iterm2_image_reaches_render_state() {
+        let (surface, mut state) = image_surface();
+        // 2x2 RGBA PNG: red, green / blue, white.
+        surface.inject_output(
+            b"\x1b]1337;File=inline=1;size=75:iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP4z8DwHwyBNBgAAEnICfcD2WTxAAAAAElFTkSuQmCC\x07",
+        );
+        state.update();
+
+        assert_eq!(state.image_count(), 1);
+        let placement = state
+            .image_placement(0, CELL_W, CELL_H)
+            .expect("placement in view");
+        assert_eq!(placement.protocol, ImageProtocol::Inline);
+        assert_eq!((placement.geometry.x, placement.geometry.y), (0.0, 0.0));
+        let (width, height, _) = state
+            .image_info(ImageProtocol::Inline, placement.image_id)
+            .expect("stored image");
+        assert_eq!((width, height), (2, 2));
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            state.image_rgba(ImageProtocol::Inline, placement.image_id, &mut buf),
+            16
+        );
+        assert_eq!(
+            buf,
+            [
+                0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, //
+                0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]
+        );
+    }
+
+    // Sixel and iTerm2 images sit on the grid plane, under a kitty
+    // image at the same z; the list is in draw order and the kitty
+    // accessors index the kitty subset.
+    #[test]
+    fn image_list_orders_inline_under_kitty() {
+        let (surface, mut state) = image_surface();
+        surface.inject_output(b"\x1b[6;5H");
+        surface.inject_output(SIXEL_2X2_RED);
+        surface.inject_output(
+            b"\x1b[2;2H\x1b_Gf=32,s=2,v=2,i=7,a=T,z=-1;/wAA/wD/AP8AAP///////w==\x1b\\",
+        );
+        state.update();
+
+        assert_eq!(state.image_count(), 2);
+        let first = state.image_placement(0, CELL_W, CELL_H).unwrap();
+        let second = state.image_placement(1, CELL_W, CELL_H).unwrap();
+        assert_eq!(first.protocol, ImageProtocol::Inline);
+        assert_eq!(second.protocol, ImageProtocol::Kitty);
+        assert_eq!(second.image_id, 7);
+        assert_eq!((second.layer, second.z_index), (ImageLayer::BelowText, -1));
+        assert_eq!(second.geometry.x, 1.0 * CELL_W);
+
+        assert_eq!(state.kitty_count(), 1);
+        let (image_id, _, geometry) = state.kitty_geometry(0, CELL_W, CELL_H).unwrap();
+        assert_eq!(image_id, 7);
+        assert_eq!(geometry, second.geometry);
+        let (_, _, stamp) = state.image_info(ImageProtocol::Kitty, 7).unwrap();
+        assert_eq!(stamp, second.image_stamp);
+        let mut buf = [0u8; 16];
+        assert_eq!(state.image_rgba(ImageProtocol::Kitty, 7, &mut buf), 16);
+    }
+
+    // Pixels stay for as long as a placement shows the image and leave
+    // with it; quiet frames keep the placements generation, a change
+    // bumps it.
+    #[test]
+    fn inline_images_leave_with_their_placements() {
+        let (surface, mut state) = image_surface();
+        surface.inject_output(SIXEL_2X2_RED);
+        state.update();
+        let placement = state.image_placement(0, CELL_W, CELL_H).unwrap();
+        let generation = state.image_placements_generation();
+
+        // Output away from the image changes nothing about it.
+        surface.inject_output(b"\x1b[10;1Hquiet frame");
+        state.update();
+        assert_eq!(state.image_placements_generation(), generation);
+        assert!(state
+            .image_info(ImageProtocol::Inline, placement.image_id)
+            .is_some());
+
+        // A full reset drops every placement, and the store follows.
+        surface.inject_output(b"\x1bc");
+        state.update();
+        assert_eq!(state.image_count(), 0);
+        assert_ne!(state.image_placements_generation(), generation);
+        assert_eq!(
+            state.image_info(ImageProtocol::Inline, placement.image_id),
+            None
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            state.image_rgba(ImageProtocol::Inline, placement.image_id, &mut buf),
+            0
+        );
+    }
+
+    // The pixels belong to the surface: a render state made after the
+    // image arrived, or a second one, reads them too, and a surface no
+    // one renders still drops them with their placements.
+    #[test]
+    fn inline_pixels_are_shared_by_render_states() {
+        let (surface, mut first) = image_surface();
+        surface.inject_output(SIXEL_2X2_RED);
+        assert_eq!(surface.inline_images().lock().len(), 1);
+
+        let mut second = RenderState::new(&surface);
+        first.update();
+        second.update();
+        let placement = first.image_placement(0, CELL_W, CELL_H).unwrap();
+        assert_ne!(placement.image_stamp, 0);
+        // Stamps count from the surface's epoch, so a texture cache
+        // shared by the two states sees one stamp per image.
+        for state in [&first, &second] {
+            let (width, height, stamp) = state
+                .image_info(ImageProtocol::Inline, placement.image_id)
+                .expect("pixels shared");
+            assert_eq!((width, height), (2, 2));
+            assert_eq!(stamp, placement.image_stamp);
+        }
+
+        drop(first);
+        drop(second);
+        surface.inject_output(b"\x1bc");
+        assert!(surface.inline_images().lock().is_empty());
+    }
+
+    // The alternate screen has placements of its own: a program running
+    // there hides the main screen's image without dropping its pixels,
+    // and leaving brings the image back.
+    #[test]
+    fn inline_placement_waits_out_the_alternate_screen() {
+        let (surface, mut state) = image_surface();
+        surface.inject_output(SIXEL_2X2_RED);
+        state.update();
+        let placement = state.image_placement(0, CELL_W, CELL_H).unwrap();
+        let generation = state.image_placements_generation();
+
+        surface.inject_output(b"\x1b[?1049h");
+        state.update();
+        assert_eq!(state.image_count(), 0);
+        assert_ne!(state.image_placements_generation(), generation);
+        assert!(state
+            .image_info(ImageProtocol::Inline, placement.image_id)
+            .is_some());
+
+        surface.inject_output(b"\x1b[?1049l");
+        state.update();
+        assert_eq!(state.image_count(), 1);
+        assert_eq!(state.image_placement(0, CELL_W, CELL_H).unwrap(), placement);
+    }
+
+    // A placement scrolled into history stays in the list but does not
+    // resolve; scrolling the view back brings it in and moves the
+    // generation, since the host's draw list has to move too.
+    #[test]
+    fn inline_placement_follows_scrollback() {
+        let (surface, mut state) = image_surface();
+        surface.inject_output(SIXEL_2X2_RED);
+        state.update();
+        let generation = state.image_placements_generation();
+
+        surface.inject_output(&b"\n".repeat(30));
+        state.update();
+        assert_eq!(state.image_count(), 1);
+        assert!(state.image_placement(0, CELL_W, CELL_H).is_none());
+        assert_ne!(state.image_placements_generation(), generation);
+
+        // Output that scrolls the screen while the image is out of view
+        // moves nothing the host can see.
+        let generation = state.image_placements_generation();
+        surface.inject_output(&b"\n".repeat(5));
+        state.update();
+        assert_eq!(state.image_placements_generation(), generation);
+
+        surface.scroll(35);
+        state.update();
+        let placement = state
+            .image_placement(0, CELL_W, CELL_H)
+            .expect("back in view");
+        assert_eq!(placement.geometry.y, 0.0);
+    }
+
+    /// Registers `cp=100000` as the smallest `glyf`, one contour with one
+    /// point, at `upm`.
+    #[cfg(feature = "graphics")]
+    fn register_glyf(surface: &Surface, upm: u16) {
+        surface.inject_output(
+            format!("\x1b_25a1;r;cp=100000;reply=0;upm={upm};AAEAAAAAAAAAAAAAAAABAAAAAA==\x1b\\")
+                .as_bytes(),
+        );
+    }
+
+    // A delegate that draws no glyphs leaves Glyph Protocol off: nothing
+    // a program registers is kept or bound to its text.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_needs_the_delegate_to_opt_in() {
+        let surface = quiet_surface(80, 24);
+        let mut state = RenderState::new(&surface);
+        register_glyf(&surface, 1000);
+        surface.inject_output("\u{100000}".as_bytes());
+        state.update();
+        let cell = *state.square(0, 0).unwrap();
+        assert_eq!(state.glyph_version(&cell), None);
+        assert!(surface.glyph(0).is_none());
+        assert!(!surface.glyph_query_reply(false));
+    }
+
+    #[cfg(feature = "graphics")]
+    struct GlyphHost(Mutex<Vec<u32>>);
+
+    #[cfg(feature = "graphics")]
+    impl SurfaceDelegate for GlyphHost {
+        fn wakeup(&self, _surface: SurfaceId) {}
+        fn glyph_formats(&self) -> &'static [GlyphFormat] {
+            &[GlyphFormat::Glyf]
+        }
+        fn glyph_query(&self, _surface: SurfaceId, cp: u32) {
+            self.0.lock().unwrap().push(cp);
+        }
+    }
+
+    // Each cell draws the registration it was printed with; text printed
+    // before a registration draws as text.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_cells_keep_the_registration_they_were_printed_with() {
+        let engine = Engine::new(Arc::new(GlyphHost(Mutex::new(Vec::new()))));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 300".into()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        let mut state = RenderState::new(&surface);
+        surface.inject_output("\u{100000}".as_bytes());
+        register_glyf(&surface, 1000);
+        surface.inject_output("\u{100000}".as_bytes());
+        register_glyf(&surface, 2048);
+        surface.inject_output("\u{100000}".as_bytes());
+        state.update();
+        let version = |col| {
+            let cell = *state.square(0, col).unwrap();
+            state.glyph_version(&cell)
+        };
+        assert_eq!(version(0), None);
+        let (first, second) = (version(1).unwrap(), version(2).unwrap());
+        assert_ne!(first, second);
+        assert_eq!(surface.glyph(first).unwrap().upm, 1000);
+        assert_eq!(surface.glyph(second).unwrap().upm, 2048);
+    }
+
+    // The host draws `glyf` alone, so that is all programs are offered,
+    // and its answer to a query reaches the program ahead of the replies
+    // made after the query.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_query_answers_keep_request_order() {
+        let delegate = Arc::new(GlyphHost(Mutex::new(Vec::new())));
+        let engine = Engine::new(delegate.clone());
+        // The child shows the replies it is sent.
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "stty raw -echo; printf READY; cat -v".into()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn cat");
+        let shown = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !surface.dump().contains(text) {
+                assert!(
+                    Instant::now() < deadline,
+                    "no {text:?} in {:?}",
+                    surface.dump()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        shown("READY");
+
+        register_glyf(&surface, 1000);
+        surface.inject_output(b"\x1b_25a1;q;cp=100000\x1b\\\x1b_25a1;s\x1b\\");
+        assert_eq!(*delegate.0.lock().unwrap(), [0x100000]);
+        // The `s` reply waits behind the unanswered query.
+        {
+            let held = surface.replies.held.lock().unwrap();
+            assert_eq!(held.len(), 2);
+            assert!(matches!(held[0], Held::Query(0x100000, true)));
+            assert!(matches!(held[1], Held::Reply(_)));
+        }
+        assert!(surface.glyph_query_reply(false));
+        assert!(!surface.glyph_query_reply(false), "one answer per query");
+        shown("q;cp=100000;status=glossary^[\\^[_25a1;s;fmt=glyf^[\\");
+    }
+
+    // A query answers for the registry as it was when the query arrived:
+    // a registration the program sends right after it, before the host
+    // answers, doesn't show up in the answer.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_query_answers_for_the_moment_it_was_asked() {
+        let engine = Engine::new(Arc::new(GlyphHost(Mutex::new(Vec::new()))));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 300".into()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        surface.inject_output(b"\x1b_25a1;q;cp=100000\x1b\\");
+        register_glyf(&surface, 1000);
+        surface.inject_output(b"\x1b_25a1;q;cp=100000\x1b\\");
+        let held = surface.replies.held.lock().unwrap();
+        assert!(matches!(held[0], Held::Query(0x100000, false)));
+        assert!(matches!(held[1], Held::Query(0x100000, true)));
+    }
+
+    // A flood of queries, with replies behind them, that the host
+    // hasn't answered stops growing the queue: the oldest are answered
+    // `unknown`, in order, and the host drains the rest in one pass.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_query_flood_is_bounded() {
+        let engine = Engine::new(Arc::new(GlyphHost(Mutex::new(Vec::new()))));
+        let surface = engine
+            .create_surface(&SurfaceDesc {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 300".into()],
+                ..SurfaceDesc::default()
+            })
+            .expect("spawn sleeper");
+        // Queries with replies behind them (DA1), well past the bound.
+        let flood = b"\x1b_25a1;q;cp=e0a0\x1b\\\x1b[c".repeat(4 * MAX_HELD);
+        surface.inject_output(&flood);
+        {
+            let held = surface.replies.held.lock().unwrap();
+            assert!(held.len() <= MAX_HELD, "{} held", held.len());
+            assert!(matches!(held.front(), Some(Held::Query(0xe0a0, false))));
+        }
+        let mut answered = 0;
+        while surface.glyph_query_pending() == Some(0xe0a0) {
+            assert!(surface.glyph_query_reply(true));
+            answered += 1;
+        }
+        assert!(answered > 0 && answered <= MAX_HELD / 2 + 1);
+        assert!(surface.replies.held.lock().unwrap().is_empty());
+    }
+
+    // A host whose font lookup is cheap answers inside the callback.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn glyph_protocol_query_can_be_answered_from_the_callback() {
+        struct EagerHost(std::sync::OnceLock<std::sync::Weak<Surface>>);
+        impl SurfaceDelegate for EagerHost {
+            fn wakeup(&self, _surface: SurfaceId) {}
+            fn glyph_formats(&self) -> &'static [GlyphFormat] {
+                &[GlyphFormat::Vg]
+            }
+            fn glyph_query(&self, _surface: SurfaceId, _cp: u32) {
+                let surface = self.0.get().and_then(std::sync::Weak::upgrade);
+                assert!(surface.expect("surface").glyph_query_reply(true));
+            }
+        }
+        let delegate = Arc::new(EagerHost(std::sync::OnceLock::new()));
+        let engine = Engine::new(delegate.clone());
+        let surface = Arc::new(
+            engine
+                .create_surface(&SurfaceDesc {
+                    shell: Some("/bin/sh".into()),
+                    args: vec![
+                        "-c".into(),
+                        "stty raw -echo; printf READY; cat -v".into(),
+                    ],
+                    ..SurfaceDesc::default()
+                })
+                .expect("spawn cat"),
+        );
+        let _ = delegate.0.set(Arc::downgrade(&surface));
+        let shown = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !surface.dump().contains(text) {
+                assert!(
+                    Instant::now() < deadline,
+                    "no {text:?} in {:?}",
+                    surface.dump()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        shown("READY");
+        surface.inject_output(b"\x1b_25a1;q;cp=e0a0\x1b\\\x1b_25a1;s\x1b\\");
+        shown("q;cp=e0a0;status=system^[\\^[_25a1;s;fmt=vg^[\\");
+    }
+
+    /// A pty pair: the main (master) and sub (slave) ends.
+    fn openpty() -> (std::os::fd::OwnedFd, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let (mut main, mut sub) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut main,
+                &mut sub,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(main),
+                std::fs::File::from_raw_fd(sub),
+            )
+        }
+    }
+
+    struct ClosingDelegate(std::sync::atomic::AtomicBool);
+
+    impl SurfaceDelegate for ClosingDelegate {
+        fn wakeup(&self, _surface: SurfaceId) {}
+        fn close_surface(&self, _surface: SurfaceId) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // A pty master the host holds drives a surface like a spawned shell;
+    // the test writes from the other side, and closing that side ends
+    // the surface.
+    #[test]
+    fn adopts_an_existing_pty() {
+        use std::io::Write;
+        let delegate =
+            Arc::new(ClosingDelegate(std::sync::atomic::AtomicBool::new(false)));
+        let engine = Engine::new(delegate.clone());
+        let (main, mut sub) = openpty();
+        let surface = engine
+            .adopt_surface(&SurfaceDesc::default(), main)
+            .expect("adopt the pty");
+        assert_eq!(surface.child_pid(), 0);
+        let mut state = RenderState::new(&surface);
+
+        sub.write_all(b"from the other side").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            state.update();
+            if (0..state.lines())
+                .any(|i| state.text_row(i).contains("from the other side"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the output never reached the grid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(sub);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !delegate.0.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the surface did not close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn adopting_refuses_what_is_not_a_pty_master() {
+        let engine = Engine::new(Arc::new(CountingDelegate {
+            wakeups: AtomicUsize::new(0),
+        }));
+        let (read_end, _write_end) = std::io::pipe().unwrap();
+        assert!(engine
+            .adopt_surface(&SurfaceDesc::default(), read_end.into())
+            .is_err());
     }
 }

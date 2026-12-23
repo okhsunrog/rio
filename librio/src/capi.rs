@@ -1,8 +1,9 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::{
-    Action, Engine, Key, KeyAction, KeyEvent, Modifiers, RenderState, SelectionKind,
-    Side, Square, Style, StyleFlags, Surface, SurfaceDelegate, SurfaceDesc, SurfaceId,
+    Action, Engine, ImageLayer, ImageProtocol, Key, KeyAction, KeyEvent, Modifiers,
+    RenderState, SelectionKind, Side, Square, Style, StyleFlags, Surface,
+    SurfaceDelegate, SurfaceDesc, SurfaceId,
 };
 use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -15,6 +16,37 @@ pub const RIO_ACTION_CURSOR_BLINKING_CHANGE: u32 = 2;
 /// OSC 9;4 progress: `data_a` is the ConEmu state (0 remove, 1 set,
 /// 2 error, 3 indeterminate, 4 paused), `data_b` the 0-100 value.
 pub const RIO_ACTION_PROGRESS: u32 = 3;
+/// A shell command finished: `data_a` is its exit status as a signed
+/// 32-bit value in two's complement (read it as `int32_t`), or
+/// `RIO_EXIT_STATUS_NONE` when the shell sent none; `data_b` is how
+/// long it ran, in milliseconds.
+pub const RIO_ACTION_COMMAND_FINISHED: u32 = 4;
+/// `INT32_MIN`, which no real exit status takes.
+pub const RIO_EXIT_STATUS_NONE: u32 = i32::MIN as u32;
+/// A program asked for a desktop notification (OSC 9 or OSC 777
+/// `notify`): `title` is its title (empty, not NULL, when it sent none)
+/// and `subtitle` its body. See [`crate::Action::DesktopNotification`].
+pub const RIO_ACTION_DESKTOP_NOTIFICATION: u32 = 5;
+pub const RIO_NOTIFICATION_TITLE_MAX: u32 = crate::NOTIFICATION_TITLE_MAX as u32;
+pub const RIO_NOTIFICATION_BODY_MAX: u32 = crate::NOTIFICATION_BODY_MAX as u32;
+
+/// `rio_program_status_s::event`: a report, or a lifecycle event after
+/// which the host drops records (see `program_status_cb`).
+pub const RIO_PROGRAM_STATUS_REPORT: u32 = 0;
+pub const RIO_PROGRAM_STATUS_PROMPT_START: u32 = 1;
+pub const RIO_PROGRAM_STATUS_RESET: u32 = 2;
+
+pub const RIO_PROGRAM_STATE_IDLE: u32 = 0;
+pub const RIO_PROGRAM_STATE_WORKING: u32 = 1;
+pub const RIO_PROGRAM_STATE_DONE: u32 = 2;
+pub const RIO_PROGRAM_STATE_BLOCKED: u32 = 3;
+pub const RIO_PROGRAM_STATE_ERROR: u32 = 4;
+pub const RIO_PROGRAM_STATE_CLEAR: u32 = 5;
+
+pub const RIO_PROGRAM_KIND_NONE: u32 = 0;
+pub const RIO_PROGRAM_KIND_PERMISSION: u32 = 1;
+pub const RIO_PROGRAM_KIND_QUESTION: u32 = 2;
+pub const RIO_PROGRAM_KIND_AUTH: u32 = 3;
 
 pub const RIO_COLOR_NAMED: u8 = 0;
 pub const RIO_COLOR_INDEXED: u8 = 1;
@@ -52,6 +84,9 @@ pub const RIO_KEY_ALT_LEFT: u32 = 22;
 pub const RIO_KEY_ALT_RIGHT: u32 = 23;
 pub const RIO_KEY_SUPER_LEFT: u32 = 24;
 pub const RIO_KEY_SUPER_RIGHT: u32 = 25;
+/// A numpad key; `codepoint` is the symbol on it: `'0'` to `'9'`, `.`, `/`,
+/// `*`, `-`, `+`, `=`, or `'\r'` for Enter.
+pub const RIO_KEY_KEYPAD: u32 = 26;
 
 pub const RIO_KEY_ACTION_PRESS: u32 = 0;
 pub const RIO_KEY_ACTION_REPEAT: u32 = 1;
@@ -77,6 +112,25 @@ pub struct rio_action_s {
     pub data_b: u32,
 }
 
+/// One OSC 7501 event. Strings are UTF-8, NULL when absent, and valid
+/// only for the duration of the callback.
+#[repr(C)]
+pub struct rio_program_status_s {
+    /// `RIO_PROGRAM_STATUS_*`. The fields below are set only for REPORT.
+    pub event: u32,
+    /// `RIO_PROGRAM_STATE_*`.
+    pub state: u32,
+    /// `RIO_PROGRAM_KIND_*`; only ever non-NONE when `state` is BLOCKED.
+    pub kind: u32,
+    /// 0-100, or -1 when absent (indeterminate).
+    pub progress: i32,
+    /// Slash-separated record path; NULL addresses the root record.
+    pub id: *const c_char,
+    pub app: *const c_char,
+    pub msg: *const c_char,
+    pub title: *const c_char,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct rio_runtime_config_s {
@@ -85,6 +139,43 @@ pub struct rio_runtime_config_s {
     pub action_cb: Option<extern "C" fn(*mut c_void, usize, rio_action_s)>,
     pub clipboard_write_cb: Option<extern "C" fn(*mut c_void, usize, u8, *const c_char)>,
     pub close_surface_cb: Option<extern "C" fn(*mut c_void, usize)>,
+    pub program_status_cb:
+        Option<extern "C" fn(*mut c_void, usize, *const rio_program_status_s)>,
+    /// Glyph Protocol payload formats the host draws, as
+    /// `RIO_GLYPH_FORMAT_*` bits. Zero, or no `glyph_query_cb`, leaves the
+    /// protocol off.
+    pub glyph_formats: u32,
+    pub glyph_query_cb: Option<extern "C" fn(*mut c_void, usize, u32)>,
+}
+
+/// Glyph Protocol payload formats (spec §8), for
+/// `rio_runtime_config_s::glyph_formats`. One bit per format, in the
+/// order of [`crate::GlyphFormat::ALL`].
+pub const RIO_GLYPH_FORMAT_GLYF: u32 = 1 << 0;
+pub const RIO_GLYPH_FORMAT_COLRV0: u32 = 1 << 1;
+pub const RIO_GLYPH_FORMAT_COLRV1: u32 = 1 << 2;
+pub const RIO_GLYPH_FORMAT_VG: u32 = 1 << 3;
+
+/// The formats named by `RIO_GLYPH_FORMAT_*` bits, as the `'static`
+/// list [`SurfaceDelegate::glyph_formats`] hands out. Unknown bits are
+/// ignored.
+fn glyph_formats_from_bits(bits: u32) -> &'static [crate::GlyphFormat] {
+    use crate::GlyphFormat;
+    use std::sync::OnceLock;
+    static SUBSETS: OnceLock<Vec<Vec<GlyphFormat>>> = OnceLock::new();
+    let all = GlyphFormat::ALL;
+    let subsets = SUBSETS.get_or_init(|| {
+        (0..1u32 << all.len())
+            .map(|mask| {
+                all.iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, f)| *f)
+                    .collect()
+            })
+            .collect()
+    });
+    &subsets[(bits & ((1 << all.len()) - 1)) as usize]
 }
 
 #[repr(C)]
@@ -179,6 +270,9 @@ pub struct rio_key_event_s {
 
 struct CDelegate {
     config: rio_runtime_config_s,
+    /// From `config.glyph_formats`; empty without a `glyph_query_cb`,
+    /// since a query nobody answers would hold every later reply.
+    glyph_formats: &'static [crate::GlyphFormat],
 }
 
 unsafe impl Send for CDelegate {}
@@ -192,10 +286,16 @@ impl SurfaceDelegate for CDelegate {
     }
 
     fn action(&self, surface: SurfaceId, action: Action) {
+        if let Action::ProgramStatus(event) = action {
+            self.program_status(surface, event);
+            return;
+        }
         let Some(cb) = self.config.action_cb else {
             return;
         };
         match action {
+            // Has its own callback; routed above.
+            Action::ProgramStatus(_) => {}
             Action::SetTitle { title, subtitle } => {
                 let title = CString::new(title).unwrap_or_default();
                 let subtitle_c = subtitle.map(|s| CString::new(s).unwrap_or_default());
@@ -240,6 +340,41 @@ impl SurfaceDelegate for CDelegate {
                     },
                 );
             }
+            Action::CommandFinished {
+                exit_status,
+                duration,
+            } => {
+                cb(
+                    self.config.userdata,
+                    surface,
+                    rio_action_s {
+                        tag: RIO_ACTION_COMMAND_FINISHED,
+                        title: std::ptr::null(),
+                        subtitle: std::ptr::null(),
+                        // The sentinel is INT32_MIN, so a status
+                        // saturated down to it moves up by one.
+                        data_a: exit_status.map_or(RIO_EXIT_STATUS_NONE, |status| {
+                            status.max(i32::MIN + 1) as u32
+                        }),
+                        data_b: u32::try_from(duration.as_millis()).unwrap_or(u32::MAX),
+                    },
+                );
+            }
+            Action::DesktopNotification { title, body } => {
+                let title = CString::new(title).unwrap_or_default();
+                let body = CString::new(body).unwrap_or_default();
+                cb(
+                    self.config.userdata,
+                    surface,
+                    rio_action_s {
+                        tag: RIO_ACTION_DESKTOP_NOTIFICATION,
+                        title: title.as_ptr(),
+                        subtitle: body.as_ptr(),
+                        data_a: 0,
+                        data_b: 0,
+                    },
+                );
+            }
             Action::CursorBlinkingChange => {
                 cb(
                     self.config.userdata,
@@ -272,6 +407,84 @@ impl SurfaceDelegate for CDelegate {
         if let Some(cb) = self.config.close_surface_cb {
             cb(self.config.userdata, surface);
         }
+    }
+
+    fn handles_program_status(&self) -> bool {
+        self.config.program_status_cb.is_some()
+    }
+
+    fn glyph_formats(&self) -> &'static [crate::GlyphFormat] {
+        self.glyph_formats
+    }
+
+    fn glyph_query(&self, surface: SurfaceId, cp: u32) {
+        if let Some(cb) = self.config.glyph_query_cb {
+            cb(self.config.userdata, surface, cp);
+        }
+    }
+}
+
+impl CDelegate {
+    fn program_status(&self, surface: SurfaceId, event: crate::ProgramStatusEvent) {
+        use crate::{BlockedKind, ProgramState, ProgramStatusEvent};
+        let Some(cb) = self.config.program_status_cb else {
+            return;
+        };
+        let report = match event {
+            ProgramStatusEvent::PromptStart | ProgramStatusEvent::Reset => {
+                let event = if matches!(event, ProgramStatusEvent::Reset) {
+                    RIO_PROGRAM_STATUS_RESET
+                } else {
+                    RIO_PROGRAM_STATUS_PROMPT_START
+                };
+                let status = rio_program_status_s {
+                    event,
+                    state: 0,
+                    kind: RIO_PROGRAM_KIND_NONE,
+                    progress: -1,
+                    id: std::ptr::null(),
+                    app: std::ptr::null(),
+                    msg: std::ptr::null(),
+                    title: std::ptr::null(),
+                };
+                cb(self.config.userdata, surface, &status);
+                return;
+            }
+            ProgramStatusEvent::Report(report) => report,
+        };
+        // Validated upstream: no control characters, so no interior NUL.
+        let cstr = |s: Option<String>| s.and_then(|s| CString::new(s).ok());
+        let (id, app, msg, title) = (
+            cstr(report.id),
+            cstr(report.app),
+            cstr(report.msg),
+            cstr(report.title),
+        );
+        let ptr =
+            |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let status = rio_program_status_s {
+            event: RIO_PROGRAM_STATUS_REPORT,
+            state: match report.state {
+                ProgramState::Idle => RIO_PROGRAM_STATE_IDLE,
+                ProgramState::Working => RIO_PROGRAM_STATE_WORKING,
+                ProgramState::Done => RIO_PROGRAM_STATE_DONE,
+                ProgramState::Blocked => RIO_PROGRAM_STATE_BLOCKED,
+                ProgramState::Error => RIO_PROGRAM_STATE_ERROR,
+                ProgramState::Clear => RIO_PROGRAM_STATE_CLEAR,
+            },
+            kind: match report.kind {
+                None => RIO_PROGRAM_KIND_NONE,
+                Some(BlockedKind::Permission) => RIO_PROGRAM_KIND_PERMISSION,
+                Some(BlockedKind::Question) => RIO_PROGRAM_KIND_QUESTION,
+                Some(BlockedKind::Auth) => RIO_PROGRAM_KIND_AUTH,
+            },
+            progress: report.progress.map_or(-1, i32::from),
+            id: ptr(&id),
+            app: ptr(&app),
+            msg: ptr(&msg),
+            title: ptr(&title),
+        };
+        cb(self.config.userdata, surface, &status);
     }
 }
 
@@ -533,8 +746,15 @@ pub unsafe extern "C" fn rio_engine_new(
         if config.is_null() {
             return std::ptr::null_mut();
         }
+        let config = unsafe { *config };
+        let glyph_formats = if config.glyph_query_cb.is_some() {
+            glyph_formats_from_bits(config.glyph_formats)
+        } else {
+            &[]
+        };
         let delegate = Arc::new(CDelegate {
-            config: unsafe { *config },
+            config,
+            glyph_formats,
         });
         Box::into_raw(Box::new(Engine::new(delegate)))
     }))
@@ -581,7 +801,7 @@ pub unsafe extern "C" fn rio_surface_new(
         match engine.create_surface(&desc) {
             Ok(surface) => Box::into_raw(Box::new(surface)),
             Err(err) => {
-                tracing::error!("rio_surface_new failed: {err}");
+                log::error!("rio_surface_new failed: {err}");
                 std::ptr::null_mut()
             }
         }
@@ -680,8 +900,27 @@ pub unsafe extern "C" fn rio_surface_paste(
             return;
         }
         let slice = unsafe { std::slice::from_raw_parts(bytes as *const u8, len) };
-        unsafe { &*surface }.paste(&String::from_utf8_lossy(slice));
+        // Copied once here (borrowed text; the buffer is the host's only
+        // for this call), or not at all when invalid UTF-8 was already
+        // repaired into an owned string.
+        unsafe { &*surface }.paste(String::from_utf8_lossy(slice));
     }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_paste_is_safe(
+    surface: *const Surface,
+    bytes: *const c_char,
+    len: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() || bytes.is_null() {
+            return true;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(bytes as *const u8, len) };
+        unsafe { &*surface }.paste_is_safe(&String::from_utf8_lossy(slice))
+    }))
+    .unwrap_or(true)
 }
 
 #[no_mangle]
@@ -724,6 +963,12 @@ pub unsafe extern "C" fn rio_surface_key(
             RIO_KEY_ALT_RIGHT => Some(Key::AltRight),
             RIO_KEY_SUPER_LEFT => Some(Key::SuperLeft),
             RIO_KEY_SUPER_RIGHT => Some(Key::SuperRight),
+            RIO_KEY_KEYPAD => match char::from_u32(event.codepoint)
+                .and_then(crate::key::Keypad::from_symbol)
+            {
+                Some(keypad) => Some(Key::Keypad(keypad)),
+                None => return false,
+            },
             _ => return false,
         };
 
@@ -769,6 +1014,16 @@ pub unsafe extern "C" fn rio_surface_mode_bits(surface: *const Surface) -> u32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rio_surface_set_focus(surface: *mut Surface, focused: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() {
+            return;
+        }
+        unsafe { &*surface }.set_focus(focused);
+    }));
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rio_surface_set_alt_is_meta(
     surface: *mut Surface,
     enabled: bool,
@@ -791,6 +1046,19 @@ pub unsafe extern "C" fn rio_surface_set_grapheme_clustering(
             return;
         }
         unsafe { &*surface }.set_grapheme_clustering(enabled);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_set_cursor_shaping_break(
+    surface: *mut Surface,
+    enabled: bool,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() {
+            return;
+        }
+        unsafe { &*surface }.set_cursor_shaping_break(enabled);
     }));
 }
 
@@ -1050,6 +1318,48 @@ pub unsafe extern "C" fn rio_render_state_reset_dirty(state: *mut RenderState) {
     }));
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_set_scroll_rotation(
+    state: *mut RenderState,
+    enabled: bool,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !state.is_null() {
+            unsafe { &mut *state }.set_scroll_rotation(enabled);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_scroll(
+    state: *const RenderState,
+    start: *mut u16,
+    end: *mut u16,
+    delta: *mut i32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return false;
+        }
+        let Some(scroll) = unsafe { &*state }.scroll() else {
+            return false;
+        };
+        unsafe {
+            if !start.is_null() {
+                *start = scroll.start as u16;
+            }
+            if !end.is_null() {
+                *end = scroll.end as u16;
+            }
+            if !delta.is_null() {
+                *delta = scroll.delta;
+            }
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 /// The no-color value: kind [`RIO_COLOR_NONE`], everything else zero.
 fn none_color() -> rio_color_s {
     rio_color_s {
@@ -1085,7 +1395,7 @@ pub unsafe extern "C" fn rio_render_state_cell(
             return empty_cell();
         };
         let mut markers = 0;
-        if state.cluster_of(square).is_some() {
+        if state.cluster_of(line as usize, column as usize).is_some() {
             markers |= RIO_CELL_HAS_CLUSTER;
         }
         if style.underline_color.is_some() {
@@ -1108,6 +1418,96 @@ fn cell_style(state: &RenderState, line: u16, column: u16) -> Option<(&Square, S
     let square = state.square(line as usize, column as usize)?;
     let style = state.style_at(line as usize, column as usize, square);
     Some((square, style))
+}
+
+/// The Glyph Protocol registration a cell was printed with, as the
+/// version `rio_surface_glyph_query_reply`'s registry keys it by: a
+/// host that draws glyphs itself looks it up to rasterize, and can key
+/// a cache on it, since a version always means the same glyph. False
+/// for every other cell, a NULL state, or when the host draws no
+/// formats.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_cell_glyph(
+    state: *const RenderState,
+    line: u16,
+    column: u16,
+    version: *mut u32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return false;
+        }
+        let state = unsafe { &*state };
+        let Some(square) = state.square(line as usize, column as usize) else {
+            return false;
+        };
+        // Without `graphics` no registration is stored.
+        #[cfg(feature = "graphics")]
+        let found = state.glyph_version(square);
+        #[cfg(not(feature = "graphics"))]
+        let found: Option<u32> = {
+            let _ = square;
+            None
+        };
+        let Some(found) = found else {
+            return false;
+        };
+        if !version.is_null() {
+            unsafe { *version = found };
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// The codepoint of the oldest Glyph Protocol query still waiting for
+/// [`rio_surface_glyph_query_reply`], in `*cp`. A host answers them all
+/// in one pass: `while pending { reply }`. False when none is waiting.
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_glyph_query_pending(
+    surface: *const Surface,
+    cp: *mut u32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() || cp.is_null() {
+            return false;
+        }
+        #[cfg(feature = "graphics")]
+        if let Some(pending) = unsafe { &*surface }.glyph_query_pending() {
+            unsafe { *cp = pending };
+            return true;
+        }
+        false
+    }))
+    .unwrap_or(false)
+}
+
+/// Answer the oldest Glyph Protocol query `glyph_query_cb` reported for
+/// this surface: `system` says whether the host's fonts draw its
+/// codepoint; whether a program registered it is filled in here. Call
+/// once per query, in order, from any thread, but not from inside a
+/// librio callback other than `glyph_query_cb` itself. Replies the
+/// terminal made after the query wait for this answer. False, sending
+/// nothing, when no query is waiting.
+#[no_mangle]
+pub unsafe extern "C" fn rio_surface_glyph_query_reply(
+    surface: *const Surface,
+    system: bool,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if surface.is_null() {
+            return false;
+        }
+        #[cfg(feature = "graphics")]
+        return unsafe { &*surface }.glyph_query_reply(system);
+        // Without `graphics` no query is ever held.
+        #[cfg(not(feature = "graphics"))]
+        {
+            let _ = system;
+            false
+        }
+    }))
+    .unwrap_or(false)
 }
 
 /// The cell's explicit SGR 58 underline color, or kind
@@ -1199,7 +1599,7 @@ pub unsafe extern "C" fn rio_render_state_cell_cluster(
         let Some(square) = state.square(line as usize, column as usize) else {
             return 0;
         };
-        let Some(cluster) = state.cluster_of(square) else {
+        let Some(cluster) = state.cluster_of(line as usize, column as usize) else {
             return 0;
         };
         let total = 1 + cluster.len();
@@ -1591,6 +1991,201 @@ pub unsafe extern "C" fn rio_render_state_kitty_image_rgba(
     .unwrap_or(0)
 }
 
+/// Image protocols, for `rio_image_placement_s.protocol` and the
+/// `rio_render_state_image_*` lookups. Ids are only unique within one.
+pub const RIO_IMAGE_PROTOCOL_KITTY: u8 = 0;
+/// Sixel and iTerm2 inline images, which share one store.
+pub const RIO_IMAGE_PROTOCOL_INLINE: u8 = 1;
+
+/// Image layers, for `rio_image_placement_s.layer`. Draw in this order:
+/// images below the background, cell backgrounds, images below the
+/// text, text, images above the text; within a layer by z-index.
+pub const RIO_IMAGE_LAYER_BELOW_BACKGROUND: u8 = 0;
+pub const RIO_IMAGE_LAYER_BELOW_TEXT: u8 = 1;
+pub const RIO_IMAGE_LAYER_ABOVE_TEXT: u8 = 2;
+
+/// One rectangle of one image, of any protocol, resolved to viewport
+/// pixels. `x`/`y` are relative to the grid origin (add your padding);
+/// `src_*` is the normalized source rectangle within the image. Cache
+/// textures by (`protocol`, `image_id`, `image_stamp`): the stamp
+/// changes whenever the image's pixels do, and is never 0 while they
+/// are available, so 0 can stand for "no texture yet".
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct rio_image_placement_s {
+    pub image_id: u64,
+    pub image_stamp: u64,
+    pub z_index: i32,
+    pub protocol: u8,
+    pub layer: u8,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub src_x: f32,
+    pub src_y: f32,
+    pub src_w: f32,
+    pub src_h: f32,
+}
+
+fn image_protocol(protocol: u8) -> Option<ImageProtocol> {
+    match protocol {
+        RIO_IMAGE_PROTOCOL_KITTY => Some(ImageProtocol::Kitty),
+        RIO_IMAGE_PROTOCOL_INLINE => Some(ImageProtocol::Inline),
+        _ => None,
+    }
+}
+
+/// Number of image placements of every protocol in the last snapshot
+/// (visible or not), in draw order: by z-index, lowest first, with
+/// sixel/iTerm2 images under kitty ones at the same z. Resolve each
+/// with [`rio_render_state_image_placement`], which filters to the
+/// viewport. The kitty-only calls above remain as a subset of this:
+/// draw from one or the other, never both, or kitty images are drawn
+/// twice. Later versions may add protocols; skip a placement whose
+/// protocol you don't know.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_image_count(
+    state: *const RenderState,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return 0;
+        }
+        unsafe { &*state }.image_count()
+    }))
+    .unwrap_or(0)
+}
+
+/// Changes whenever an update changes the placement list or moves it
+/// on screen (a scroll). A host that keeps a draw list rebuilds it only
+/// when this differs from the value it last built against. Compare for
+/// equality only; it is 0 until the first image appears.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_image_placements_generation(
+    state: *const RenderState,
+) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return 0;
+        }
+        unsafe { &*state }.image_placements_generation()
+    }))
+    .unwrap_or(0)
+}
+
+/// Resolve placement `index` against the current viewport with the
+/// renderer's cell metrics. Returns false when it's scrolled out of view.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_image_placement(
+    state: *const RenderState,
+    index: usize,
+    cell_width: f32,
+    cell_height: f32,
+    out: *mut rio_image_placement_s,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() || out.is_null() {
+            return false;
+        }
+        let Some(placement) =
+            unsafe { &*state }.image_placement(index, cell_width, cell_height)
+        else {
+            return false;
+        };
+        let geometry = placement.geometry;
+        unsafe {
+            *out = rio_image_placement_s {
+                image_id: placement.image_id,
+                image_stamp: placement.image_stamp,
+                z_index: placement.z_index,
+                protocol: match placement.protocol {
+                    ImageProtocol::Kitty => RIO_IMAGE_PROTOCOL_KITTY,
+                    ImageProtocol::Inline => RIO_IMAGE_PROTOCOL_INLINE,
+                },
+                layer: match placement.layer {
+                    ImageLayer::BelowBackground => RIO_IMAGE_LAYER_BELOW_BACKGROUND,
+                    ImageLayer::BelowText => RIO_IMAGE_LAYER_BELOW_TEXT,
+                    ImageLayer::AboveText => RIO_IMAGE_LAYER_ABOVE_TEXT,
+                },
+                x: geometry.x,
+                y: geometry.y,
+                width: geometry.width,
+                height: geometry.height,
+                src_x: geometry.source_rect[0],
+                src_y: geometry.source_rect[1],
+                src_w: geometry.source_rect[2] - geometry.source_rect[0],
+                src_h: geometry.source_rect[3] - geometry.source_rect[1],
+            };
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Pixel dimensions and change stamp of an image of either protocol;
+/// false when it is unknown. Each out pointer may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_image_info(
+    state: *const RenderState,
+    protocol: u8,
+    image_id: u64,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_stamp: *mut u64,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return false;
+        }
+        let Some(protocol) = image_protocol(protocol) else {
+            return false;
+        };
+        let Some((width, height, stamp)) =
+            unsafe { &*state }.image_info(protocol, image_id)
+        else {
+            return false;
+        };
+        unsafe {
+            if !out_width.is_null() {
+                *out_width = width as u32;
+            }
+            if !out_height.is_null() {
+                *out_height = height as u32;
+            }
+            if !out_stamp.is_null() {
+                *out_stamp = stamp;
+            }
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Copy an image of either protocol into `buf` as tightly-packed
+/// RGBA8. Returns the bytes written (width * height * 4), or 0 when the
+/// image is unknown or `cap` is too small.
+#[no_mangle]
+pub unsafe extern "C" fn rio_render_state_image_rgba(
+    state: *const RenderState,
+    protocol: u8,
+    image_id: u64,
+    buf: *mut u8,
+    cap: usize,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() || buf.is_null() {
+            return 0;
+        }
+        let Some(protocol) = image_protocol(protocol) else {
+            return 0;
+        };
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
+        unsafe { &*state }.image_rgba(protocol, image_id, slice)
+    }))
+    .unwrap_or(0)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rio_render_state_cursor(
     state: *const RenderState,
@@ -1856,5 +2451,199 @@ mod persistence_tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let dump = surface.dump();
         assert!(dump.contains("hello persistence"), "dump was: {dump:?}");
+    }
+}
+
+// Spawns /bin/sh, as the surface tests in lib.rs do.
+#[cfg(all(
+    test,
+    feature = "graphics",
+    feature = "pty",
+    not(target_os = "windows")
+))]
+mod glyph_protocol_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn format_bits_name_the_formats_in_reply_order() {
+        use crate::GlyphFormat;
+        assert!(glyph_formats_from_bits(0).is_empty());
+        assert_eq!(
+            glyph_formats_from_bits(RIO_GLYPH_FORMAT_VG),
+            [GlyphFormat::Vg]
+        );
+        assert_eq!(
+            glyph_formats_from_bits(RIO_GLYPH_FORMAT_VG | RIO_GLYPH_FORMAT_GLYF),
+            [GlyphFormat::Glyf, GlyphFormat::Vg]
+        );
+        // Bits no format has yet are ignored.
+        assert_eq!(
+            glyph_formats_from_bits(1 << 31 | RIO_GLYPH_FORMAT_COLRV1),
+            [GlyphFormat::ColrV1]
+        );
+    }
+
+    static QUERIES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+    extern "C" fn record_query(_userdata: *mut c_void, surface: usize, cp: u32) {
+        QUERIES.lock().unwrap().push((surface, cp));
+    }
+
+    extern "C" fn ignore_wakeup(_userdata: *mut c_void, _surface: usize) {}
+
+    unsafe fn sleeper(formats: u32, query: bool) -> (*mut Engine, *mut Surface) {
+        let mut config: rio_runtime_config_s = unsafe { std::mem::zeroed() };
+        config.wakeup_cb = Some(ignore_wakeup);
+        config.glyph_formats = formats;
+        if query {
+            config.glyph_query_cb = Some(record_query);
+        }
+        let engine = unsafe { rio_engine_new(&config) };
+        assert!(!engine.is_null());
+        let shell = CString::new("/bin/sh").unwrap();
+        let args = [
+            CString::new("-c").unwrap(),
+            CString::new("sleep 300").unwrap(),
+        ];
+        let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        let desc = rio_surface_config_s {
+            shell: shell.as_ptr(),
+            working_dir: std::ptr::null(),
+            cols: 80,
+            rows: 24,
+            pixel_width: 800,
+            pixel_height: 480,
+            scrollback: 100,
+            args: argv.as_ptr(),
+            args_len: argv.len(),
+        };
+        let surface = unsafe { rio_surface_new(engine, &desc) };
+        assert!(!surface.is_null());
+        (engine, surface)
+    }
+
+    const VG_SQUARE: &[u8] =
+        b"\x1b_25a1;r;cp=100000;fmt=vg;vb=0,0,24,24;reply=0;fill=nonzero,fg:M4 4h16v16H4Z\x1b\\\xf4\x80\x80\x80";
+
+    fn cell_glyph(surface: *mut Surface) -> Option<u32> {
+        unsafe {
+            let state = rio_render_state_new(surface);
+            rio_render_state_update(state);
+            let mut version = 0;
+            let found = rio_render_state_cell_glyph(state, 0, 0, &mut version);
+            rio_render_state_free(state);
+            found.then_some(version)
+        }
+    }
+
+    // A host that lists `vg` and answers queries gets `vg` registrations
+    // bound to the cells printed with them, and its answer goes out.
+    #[test]
+    fn a_host_that_lists_vg_draws_what_programs_register() {
+        unsafe {
+            let (engine, surface) = sleeper(RIO_GLYPH_FORMAT_VG, true);
+            rio_surface_inject_output(
+                surface,
+                VG_SQUARE.as_ptr().cast(),
+                VG_SQUARE.len(),
+            );
+            let version = cell_glyph(surface).expect("the cell keeps its registration");
+            assert!((*surface).glyph(version).is_some());
+
+            let query = b"\x1b_25a1;q;cp=100000\x1b\\";
+            rio_surface_inject_output(surface, query.as_ptr().cast(), query.len());
+            let id = rio_surface_id(surface);
+            assert!(QUERIES.lock().unwrap().contains(&(id, 0x100000)));
+            assert!(rio_surface_glyph_query_reply(surface, false));
+            assert!(!rio_surface_glyph_query_reply(surface, false));
+
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+
+    // Without a query callback nobody would answer `q`, so the formats
+    // are dropped and the protocol stays off.
+    #[test]
+    fn formats_without_a_query_callback_leave_the_protocol_off() {
+        unsafe {
+            let (engine, surface) = sleeper(RIO_GLYPH_FORMAT_VG, false);
+            rio_surface_inject_output(
+                surface,
+                VG_SQUARE.as_ptr().cast(),
+                VG_SQUARE.len(),
+            );
+            assert_eq!(cell_glyph(surface), None);
+            rio_surface_free(surface);
+            rio_engine_free(engine);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, SurfaceDelegate};
+    use std::sync::Mutex;
+
+    /// Each action seen: its tag, title and subtitle (None for NULL).
+    type Seen = (u32, Option<String>, Option<String>);
+    static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+    extern "C" fn record(_: *mut c_void, _: usize, action: rio_action_s) {
+        let text = |p: *const c_char| {
+            (!p.is_null())
+                .then(|| unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string())
+        };
+        SEEN.lock().unwrap().push((
+            action.tag,
+            text(action.title),
+            text(action.subtitle),
+        ));
+    }
+
+    // Over the C API a notification is tag 5, with an empty (not NULL)
+    // title when the program sent none and the body in `subtitle`.
+    #[test]
+    fn capi_desktop_notification() {
+        let delegate = CDelegate {
+            config: rio_runtime_config_s {
+                userdata: std::ptr::null_mut(),
+                wakeup_cb: None,
+                action_cb: Some(record),
+                clipboard_write_cb: None,
+                close_surface_cb: None,
+                program_status_cb: None,
+                glyph_formats: 0,
+                glyph_query_cb: None,
+            },
+            glyph_formats: &[],
+        };
+        for (title, body) in [("", "done"), ("Deploy", "it shipped")] {
+            delegate.action(
+                1,
+                Action::DesktopNotification {
+                    title: title.into(),
+                    body: body.into(),
+                },
+            );
+        }
+        let seen = SEEN.lock().unwrap();
+        assert_eq!(
+            *seen,
+            [
+                (
+                    RIO_ACTION_DESKTOP_NOTIFICATION,
+                    Some("".into()),
+                    Some("done".into())
+                ),
+                (
+                    RIO_ACTION_DESKTOP_NOTIFICATION,
+                    Some("Deploy".into()),
+                    Some("it shipped".into())
+                ),
+            ]
+        );
     }
 }
