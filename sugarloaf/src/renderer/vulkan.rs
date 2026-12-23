@@ -117,16 +117,11 @@ pub struct VulkanRenderer {
     image_uniform_descriptor_pool: vk::DescriptorPool,
     image_uniform_descriptor_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     image_uniform_buffers: [VulkanBuffer; FRAMES_IN_FLIGHT],
-    /// Per-slot per-instance `ImageInstance` vertex buffer ring (for
-    /// kitty/sixel images). The bg image gets its own dedicated
-    /// 1-instance vertex buffer (`image_bg_vertex_buffers`).
+    /// Each frame keeps the textures backing its recorded descriptor sets
+    /// alive independently of the image cache, even after a Kitty delete.
+    frame_images: [Vec<Arc<VulkanImageTexture>>; FRAMES_IN_FLIGHT],
     image_instance_buffers: [Option<VulkanBuffer>; FRAMES_IN_FLIGHT],
     image_instance_capacity: [usize; FRAMES_IN_FLIGHT],
-    /// Dedicated single-instance vertex buffer for the background
-    /// image (one per slot). Kept separate so the bg draw never
-    /// collides with kitty placement slots — same pattern as the
-    /// wgpu `background_image_vertex_buffer`.
-    image_bg_vertex_buffers: [VulkanBuffer; FRAMES_IN_FLIGHT],
     /// Sampler shared by every image draw. Linear filtering for
     /// background images (smooth scaling); kitty graphics also looks
     /// fine with linear.
@@ -264,12 +259,6 @@ impl VulkanRenderer {
             color_format,
         );
 
-        let image_bg_vertex_buffers = std::array::from_fn(|_| {
-            ctx.allocate_host_visible_buffer(
-                std::mem::size_of::<ImageInstance>() as u64,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )
-        });
         let image_sampler = create_image_sampler(device);
 
         Self {
@@ -298,7 +287,7 @@ impl VulkanRenderer {
             image_uniform_buffers,
             image_instance_buffers: std::array::from_fn(|_| None),
             image_instance_capacity: [0; FRAMES_IN_FLIGHT],
-            image_bg_vertex_buffers,
+            frame_images: std::array::from_fn(|_| Vec::new()),
             image_sampler,
         }
     }
@@ -383,24 +372,17 @@ impl VulkanRenderer {
         }
     }
 
-    /// Draw a batch of image overlays (kitty / sixel placements) for
-    /// one layer (BelowText or AboveText). Each `(descriptor_set,
-    /// instance)` pair is one image placement — caller has resolved
-    /// the per-image descriptor set ahead of time. Writes all
-    /// instances into the per-slot ring buffer in order, then issues
-    /// one `cmd_draw(4, 1, ...)` per placement, binding the buffer
-    /// at the matching byte offset.
-    ///
-    /// Pre-binds the uniform set + image pipeline once, then loops
-    /// per-image just to update the texture descriptor + vertex
-    /// buffer offset.
-    pub fn render_image_overlays(
+    /// Called once after acquire_frame has waited for this slot's fence.
+    /// Release the previous frame even if the new one has no images.
+    pub fn prepare_images(
         &mut self,
-        cmd: vk::CommandBuffer,
         slot: usize,
         viewport: [f32; 2],
-        draws: &[(vk::DescriptorSet, ImageInstance)],
+        draws: &[(&Arc<VulkanImageTexture>, ImageInstance)],
     ) {
+        let textures = &mut self.frame_images[slot];
+        textures.clear();
+        textures.extend(draws.iter().map(|(texture, _)| Arc::clone(texture)));
         if draws.is_empty() {
             return;
         }
@@ -423,7 +405,6 @@ impl VulkanRenderer {
         // Grow the per-slot kitty/sixel instance buffer if needed.
         let count = draws.len();
         let stride = std::mem::size_of::<ImageInstance>();
-        let needed_bytes = count * stride;
         if count > self.image_instance_capacity[slot] {
             let new_cap = count.next_power_of_two().max(16);
             self.image_instance_buffers[slot] = Some(allocate_host_visible_buffer_raw(
@@ -437,11 +418,23 @@ impl VulkanRenderer {
         unsafe {
             // Write instances contiguously, ordered the same as `draws`.
             let dst = buf.as_mut_ptr() as *mut ImageInstance;
-            for (i, (_set, inst)) in draws.iter().enumerate() {
+            for (i, (_, inst)) in draws.iter().enumerate() {
                 std::ptr::write(dst.add(i), *inst);
             }
         }
+    }
 
+    pub fn render_image_overlays(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        range: std::ops::Range<usize>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let buf = self.image_instance_buffers[slot].as_ref().unwrap();
+        let stride = std::mem::size_of::<ImageInstance>();
         unsafe {
             self.shared.cmd_bind_pipeline(
                 cmd,
@@ -457,14 +450,14 @@ impl VulkanRenderer {
                 &[self.image_uniform_descriptor_sets[slot]],
                 &[],
             );
-            for (i, (texture_set, _inst)) in draws.iter().enumerate() {
+            for i in range {
                 // Set 1 (texture) changes per-draw — rebind.
                 self.shared.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
                     self.image_pipeline_layout,
                     1,
-                    &[*texture_set],
+                    &[self.frame_images[slot][i].descriptor_set],
                     &[],
                 );
                 let byte_offset = (i * stride) as u64;
@@ -474,75 +467,8 @@ impl VulkanRenderer {
                     &[buf.handle()],
                     &[byte_offset],
                 );
-                let _ = needed_bytes; // shut up unused warning
                 self.shared.cmd_draw(cmd, 4, 1, 0, 0);
             }
-        }
-    }
-
-    /// Draw the background image, if any. Caller passes the per-image
-    /// descriptor set (allocated at upload time via
-    /// `VulkanImageTexture::new`). Writes a single ImageInstance with
-    /// `dest_pos = [0, 0]` and `dest_size = viewport` so the image
-    /// covers the whole window.
-    pub fn render_background_image(
-        &mut self,
-        cmd: vk::CommandBuffer,
-        slot: usize,
-        viewport: [f32; 2],
-        image_texture_descriptor_set: vk::DescriptorSet,
-    ) {
-        debug_assert!(slot < FRAMES_IN_FLIGHT);
-
-        // Update uniforms (transform).
-        let transform =
-            crate::components::core::orthographic_projection(viewport[0], viewport[1]);
-        let globals = QuadGlobals {
-            transform,
-            input_colorspace: self.input_colorspace,
-            _pad: [0; 3],
-        };
-        unsafe {
-            let dst = self.image_uniform_buffers[slot].as_mut_ptr() as *mut QuadGlobals;
-            std::ptr::write(dst, globals);
-        }
-
-        // Build a single full-screen ImageInstance.
-        let instance = ImageInstance {
-            dest_pos: [0.0, 0.0],
-            dest_size: viewport,
-            source_rect: [0.0, 0.0, 1.0, 1.0],
-        };
-        unsafe {
-            let dst =
-                self.image_bg_vertex_buffers[slot].as_mut_ptr() as *mut ImageInstance;
-            std::ptr::write(dst, instance);
-        }
-
-        unsafe {
-            self.shared.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.image_pipeline,
-            );
-            self.shared.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.image_pipeline_layout,
-                0,
-                &[
-                    self.image_uniform_descriptor_sets[slot],
-                    image_texture_descriptor_set,
-                ],
-                &[],
-            );
-            self.shared.cmd_bind_vertex_buffers(
-                cmd,
-                0,
-                &[self.image_bg_vertex_buffers[slot].handle()],
-                &[0],
-            );
-            self.shared.cmd_draw(cmd, 4, 1, 0, 0);
         }
     }
 

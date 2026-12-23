@@ -21,7 +21,7 @@ use rustc_hash::FxHashMap;
 // doesn't need the import.
 #[cfg(any(target_os = "macos", feature = "wgpu"))]
 use std::mem;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
@@ -716,14 +716,6 @@ impl MetalRenderer {
 }
 
 /// Backend-agnostic per-image GPU texture.
-/// Dropped when removed from the map → GPU memory freed immediately.
-///
-/// The Vulkan variant carries an inline `VulkanImageTexture`
-/// (image + view + memory + per-image descriptor pool/set) which is
-/// larger than the other variants. Boxing it would buy nothing —
-/// each entry is constructed once, lives until eviction, and is
-/// only stored in the per-image map.
-#[allow(clippy::large_enum_variant)]
 enum ImageTexture {
     #[cfg(feature = "wgpu")]
     Wgpu {
@@ -736,7 +728,7 @@ enum ImageTexture {
     /// (the descriptor set's binding 0 is wired to the image view +
     /// shared sampler at upload time, so draw paths just bind it).
     #[cfg(target_os = "linux")]
-    Vulkan(vulkan::VulkanImageTexture),
+    Vulkan(Arc<vulkan::VulkanImageTexture>),
 }
 
 /// Per-image texture entry stored in the renderer.
@@ -789,7 +781,7 @@ fn select_texture_evictions(
 /// The vertex shader generates 4 quad corners from vertex_id.
 ///
 /// `pub` because it appears in the signature of
-/// `vulkan::VulkanRenderer::render_image_overlays` (also `pub` so
+/// `vulkan::VulkanRenderer::prepare_images` (also `pub` so
 /// the `Renderer` dispatcher can call it). Not part of the crate's
 /// public API in spirit — just in visibility.
 #[repr(C)]
@@ -1265,7 +1257,7 @@ impl Renderer {
                 if let Some(old) = self.image_textures.insert(
                     overlay.image_id,
                     ImageTextureEntry {
-                        gpu: ImageTexture::Vulkan(texture),
+                        gpu: ImageTexture::Vulkan(Arc::new(texture)),
                         transmit_time: entry.transmit_time,
                         bytes,
                         last_used: current_frame,
@@ -2455,7 +2447,7 @@ impl Renderer {
             brush.image_sampler,
         );
         self.background_image_texture = Some(ImageTextureEntry {
-            gpu: ImageTexture::Vulkan(texture),
+            gpu: ImageTexture::Vulkan(Arc::new(texture)),
             transmit_time: std::time::Instant::now(),
             bytes: (pixels.width as usize) * (pixels.height as usize) * 4,
             last_used: 0,
@@ -2492,56 +2484,51 @@ impl Renderer {
         let viewport = [frame.extent.width as f32, frame.extent.height as f32];
         let slot = frame.slot;
 
-        // Resolve image draws into (descriptor_set, instance) pairs
-        // before the &mut brush borrow takes hold; the per-image
-        // texture lookup needs an immutable borrow on
-        // `self.image_textures` which would conflict with the
-        // brush's `&mut self`.
-        let below: Vec<(ash::vk::DescriptorSet, ImageInstance)> = self
-            .image_draws
-            .iter()
-            .filter(|d| d.layer == ImageLayer::BelowText)
-            .filter_map(|d| {
-                let entry = self.image_textures.get(&d.image_id)?;
-                if let ImageTexture::Vulkan(tex) = &entry.gpu {
-                    Some((tex.descriptor_set, d.instance))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let above: Vec<(ash::vk::DescriptorSet, ImageInstance)> = self
-            .image_draws
-            .iter()
-            .filter(|d| d.layer == ImageLayer::AboveText)
-            .filter_map(|d| {
-                let entry = self.image_textures.get(&d.image_id)?;
-                if let ImageTexture::Vulkan(tex) = &entry.gpu {
-                    Some((tex.descriptor_set, d.instance))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let RendererType::Vulkan(brush) = &mut self.brush_type else {
+            return;
+        };
 
-        if let RendererType::Vulkan(brush) = &mut self.brush_type {
-            if let Some(bg) = &self.background_image_texture {
-                if let ImageTexture::Vulkan(tex) = &bg.gpu {
-                    brush.render_background_image(
-                        cmd,
-                        slot,
-                        viewport,
-                        tex.descriptor_set,
-                    );
-                }
+        // Pack both layers before recording either draw. Growing or rewriting
+        // the buffer for the second layer would invalidate the first one.
+        let mut images = Vec::with_capacity(
+            self.image_draws.len() + usize::from(self.background_image_texture.is_some()),
+        );
+        if let Some(bg) = &self.background_image_texture {
+            if let ImageTexture::Vulkan(tex) = &bg.gpu {
+                images.push((
+                    tex,
+                    ImageInstance {
+                        dest_pos: [0.0, 0.0],
+                        dest_size: viewport,
+                        source_rect: [0.0, 0.0, 1.0, 1.0],
+                    },
+                ));
             }
-
-            brush.render_image_overlays(cmd, slot, viewport, &below);
-            brush.render_quads(cmd, slot, viewport, &self.instances);
-            brush.render_geometry(cmd, slot, viewport, &self.vertices);
-            brush.render_image_overlays(cmd, slot, viewport, &above);
-            brush.draw_bootstrap(cmd);
         }
+        let textures = &self.image_textures;
+        let layer = |layer| {
+            self.image_draws.iter().filter_map(move |draw| {
+                if draw.layer != layer {
+                    return None;
+                }
+                let entry = textures.get(&draw.image_id)?;
+                if let ImageTexture::Vulkan(tex) = &entry.gpu {
+                    Some((tex, draw.instance))
+                } else {
+                    None
+                }
+            })
+        };
+        images.extend(layer(ImageLayer::BelowText));
+        let split = images.len();
+        images.extend(layer(ImageLayer::AboveText));
+
+        brush.prepare_images(slot, viewport, &images);
+        brush.render_image_overlays(cmd, slot, 0..split);
+        brush.render_quads(cmd, slot, viewport, &self.instances);
+        brush.render_geometry(cmd, slot, viewport, &self.vertices);
+        brush.render_image_overlays(cmd, slot, split..images.len());
+        brush.draw_bootstrap(cmd);
     }
 
     /// Vertices accumulated for the current frame (CPU rasterizer reads these).
